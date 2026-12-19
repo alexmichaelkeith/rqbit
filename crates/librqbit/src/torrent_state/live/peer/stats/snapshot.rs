@@ -29,6 +29,26 @@ pub struct PeerStats {
     pub state: &'static str,
     pub conn_kind: Option<ConnectionKind>,
     pub client_name: Option<String>,
+    /// Present after a peer-wire handshake. HTTP web seeds have no peer wire.
+    pub connection: Option<PeerConnectionSnapshot>,
+}
+
+#[derive(Serialize)]
+pub struct PeerConnectionSnapshot {
+    pub incoming: bool,
+    /// Whether peer payloads are encrypted, including the negotiated MSE mode.
+    pub encrypted: bool,
+    pub peer_interested: bool,
+    pub peer_choking: bool,
+    pub interested: bool,
+    pub choking: bool,
+    pub optimistic: bool,
+    pub available_pieces: usize,
+    pub total_pieces: usize,
+    pub pending_requests: usize,
+    /// Approximate payload bytes/s over the last five one-second buckets.
+    pub download_bps: u64,
+    pub upload_bps: u64,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -54,10 +74,34 @@ impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
     }
 }
 
-impl From<&Peer> for PeerStats {
-    fn from(peer: &Peer) -> Self {
+impl PeerStats {
+    pub(crate) fn capture(
+        peer: &Peer,
+        total_pieces: usize,
+        unchoked: bool,
+        optimistic: bool,
+    ) -> Self {
         let state = peer.get_state();
         Self {
+            connection: peer.get_live().and_then(|live| {
+                let wire = live.wire.as_ref()?;
+                let traffic = wire.traffic.lock();
+                let (download_bps, upload_bps) = traffic.rates(traffic.elapsed());
+                Some(PeerConnectionSnapshot {
+                    incoming: wire.incoming,
+                    encrypted: wire.encrypted,
+                    peer_interested: live.peer_interested,
+                    peer_choking: traffic.peer_choking,
+                    interested: traffic.interested,
+                    choking: !unchoked,
+                    optimistic,
+                    available_pieces: live.available_pieces,
+                    total_pieces,
+                    pending_requests: live.inflight_requests.len(),
+                    download_bps,
+                    upload_bps,
+                })
+            }),
             counters: peer.stats.counters.as_ref().into(),
             state: state.name(),
             conn_kind: match state {

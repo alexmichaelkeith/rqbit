@@ -265,6 +265,8 @@ pub(crate) struct LivePeerState {
     pub client_name: Option<String>,
 
     pub peer_interested: bool,
+    pub wire: Option<stats::wire::Wire>,
+    pub available_pieces: usize,
 
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
@@ -301,6 +303,8 @@ impl LivePeerState {
             peer_id,
             client_name: None,
             peer_interested: initial_interested,
+            wire: None,
+            available_pieces: 0,
             holepunch: false,
             last_punch: None,
             bitfield: BF::default(),
@@ -314,7 +318,23 @@ impl LivePeerState {
     }
 
     pub fn has_full_torrent(&self, total_pieces: usize) -> bool {
-        self.bitfield.get(0..total_pieces).is_some_and(|s| s.all())
+        self.available_pieces == total_pieces
+    }
+
+    pub fn replace_bitfield(&mut self, bits: BF, total: usize) {
+        self.available_pieces = bits.get(..total).map_or(0, |b| b.count_ones());
+        self.bitfield = bits;
+    }
+
+    pub fn mark_have(&mut self, index: usize) -> bool {
+        if let Some(mut bit) = self.bitfield.get_mut(index)
+            && !*bit
+        {
+            *bit = true;
+            self.available_pieces += 1;
+            return true;
+        }
+        false
     }
 
     pub fn request_slots_changed(&self) -> Arc<Notify> {

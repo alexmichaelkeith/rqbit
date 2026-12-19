@@ -347,6 +347,26 @@ async fn choker_wire_denies_uninterested_and_fifth_peer_until_slot_opens() -> an
         }
         peers.push(peer);
     }
+    let snapshots = seed
+        .live()
+        .context("live")?
+        .per_peer_stats_snapshot(Default::default());
+    let wires = snapshots
+        .peers
+        .values()
+        .map(|p| p.connection.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(wires.len(), 5);
+    assert!(
+        wires
+            .iter()
+            .all(|w| w.incoming && !w.encrypted && w.peer_interested && !w.interested)
+    );
+    assert_eq!(wires.iter().filter(|w| !w.choking).count(), 4);
+    assert_eq!(
+        wires.iter().filter(|w| w.optimistic && !w.choking).count(),
+        1
+    );
     peers[0].write_all(&expect(3)).await?;
     assert_eq!(frame(&mut peers[0]).await?, expect(0));
     assert_eq!(frame(&mut peers[4]).await?, expect(1));
@@ -2149,5 +2169,90 @@ async fn peer_requester_wakes_on_partial_seed_demand_file_selection_and_late_hav
         session.stop().await;
         assert_eq!(std::fs::read(dir.path().join("pair/b"))?, b"de");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_snapshot_reports_encrypted_partial_seed_and_download_directions() -> anyhow::Result<()>
+{
+    let (info, _) = v2_pair_info();
+    let data = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    std::fs::create_dir(src.path().join("pair"))?;
+    std::fs::write(src.path().join("pair/a"), b"abc")?;
+    let options = || SessionOptions {
+        encryption: crate::EncryptionPolicy::Required,
+        disable_trackers: true,
+        ..isolated()
+    };
+    let server = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                mode: crate::ListenerMode::TcpOnly,
+                ..Default::default()
+            }),
+            ..options()
+        },
+    )
+    .await?;
+    let seed = server
+        .add_torrent(
+            AddTorrent::from_bytes(data.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                only_files: Some(vec![0]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seed")?;
+    timeout(Duration::from_secs(6), seed.wait_until_completed()).await??;
+    let client = Session::new_with_opts(dst.path().into(), options()).await?;
+    let download = client
+        .add_torrent(
+            AddTorrent::from_bytes(data),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![server.listen_addr().unwrap()]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("client")?;
+    download.wait_until_initialized().await?;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let read = |h: &crate::ManagedTorrent| {
+                h.live()?
+                    .per_peer_stats_snapshot(Default::default())
+                    .peers
+                    .into_values()
+                    .next()?
+                    .connection
+            };
+            if let (Some(incoming), Some(outgoing)) = (read(&seed), read(&download))
+                && incoming.upload_bps > 0
+                && outgoing.download_bps > 0
+            {
+                assert!(incoming.incoming && !outgoing.incoming);
+                assert!(incoming.encrypted && outgoing.encrypted);
+                assert_eq!(outgoing.total_pieces, 2);
+                assert_eq!(outgoing.available_pieces, 1);
+                assert_eq!(incoming.download_bps, 0);
+                assert_eq!(outgoing.upload_bps, 0);
+                assert!(!outgoing.peer_choking && !incoming.choking);
+                assert!(incoming.peer_interested && outgoing.interested);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    client.stop().await;
+    server.stop().await;
     Ok(())
 }

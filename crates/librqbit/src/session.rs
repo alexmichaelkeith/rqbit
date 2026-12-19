@@ -729,6 +729,7 @@ fn torrent_with_layers(
 }
 
 pub(crate) struct CheckedIncomingConnection {
+    pub encrypted: bool,
     pub kind: ConnectionKind,
     pub addr: SocketAddr,
     pub reader: BoxAsyncReadVectored,
@@ -1222,7 +1223,7 @@ impl Session {
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
 
-        let ((mut reader, writer), negotiated) = tokio::time::timeout(
+        let ((mut reader, writer), negotiated, encrypted) = tokio::time::timeout(
             rwtimeout.min(Duration::from_secs(4)),
             crate::mse::accept(
                 reader,
@@ -1260,6 +1261,7 @@ impl Session {
         Ok((
             live,
             CheckedIncomingConnection {
+                encrypted,
                 addr,
                 reader,
                 writer,

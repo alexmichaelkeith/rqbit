@@ -41,7 +41,12 @@ pub trait PeerConnectionHandler {
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
-    fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
+    fn on_handshake(
+        &self,
+        handshake: Handshake,
+        ckind: ConnectionKind,
+        encrypted: bool,
+    ) -> anyhow::Result<()>;
     fn on_extended_handshake(
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
@@ -213,7 +218,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let handshake_supports_extended = incoming.handshake.supports_extended();
 
         self.handler
-            .on_handshake(incoming.handshake, incoming.kind)
+            .on_handshake(incoming.handshake, incoming.kind, incoming.encrypted)
             .map_err(Error::Anyhow)?;
 
         self.manage_peer(ManagePeerArgs {
@@ -321,7 +326,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 return Err(Error::ConnectingToOurselves);
             }
 
-            self.handler.on_handshake(h, ckind).map_err(Error::Anyhow)?;
+            self.handler
+                .on_handshake(h, ckind, !send_handshake)
+                .map_err(Error::Anyhow)?;
 
             self.manage_peer(ManagePeerArgs {
                 handshake_supports_extended,

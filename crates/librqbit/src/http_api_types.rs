@@ -8,7 +8,9 @@ use crate::{AddTorrentOptions, PeerConnectionOptions};
 pub struct OnlyFiles(Vec<usize>);
 pub struct InitialPeers(pub Vec<SocketAddr>);
 
-pub use crate::torrent_state::peer::stats::snapshot::{PeerStatsFilter, PeerStatsSnapshot};
+pub use crate::torrent_state::peer::stats::snapshot::{
+    PeerConnectionSnapshot, PeerStatsFilter, PeerStatsSnapshot,
+};
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct TorrentAddQueryParams {

@@ -114,6 +114,10 @@ impl Choker {
                 .is_some_and(|p| p.pending.remove(chunk).is_some())
     }
 
+    pub(super) fn selected(&self) -> (HashSet<SocketAddr>, Option<SocketAddr>) {
+        (self.slots.clone(), self.optimistic.map(|(addr, _)| addr))
+    }
+
     pub(super) fn allows(&self, addr: SocketAddr) -> bool {
         self.slots.contains(&addr)
     }

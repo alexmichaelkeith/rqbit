@@ -119,7 +119,7 @@ impl PeerStates {
         total_pieces: usize,
     ) -> Option<()> {
         self.with_live_mut(handle, "update_bitfield", |live| {
-            live.bitfield = bitfield;
+            live.replace_bitfield(bitfield, total_pieces);
             self.update_seeder_flag(live, total_pieces);
         })
     }
@@ -265,7 +265,9 @@ mod tests {
         for piece in 0..TOTAL_PIECES {
             peers
                 .with_live_mut(addr, "test", |live| {
-                    *live.bitfield.get_mut(piece).unwrap() = true;
+                    assert!(live.mark_have(piece));
+                    assert!(!live.mark_have(piece));
+                    assert_eq!(live.available_pieces, piece + 1);
                     peers.update_seeder_flag(live, TOTAL_PIECES);
                 })
                 .unwrap();

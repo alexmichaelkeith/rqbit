@@ -192,9 +192,9 @@ pub(crate) async fn accept(
     policy: EncryptionPolicy,
     lookup: impl FnOnce([u8; 20]) -> Option<Id20>,
     spawner: &BlockingSpawner,
-) -> Result<(Transport, Option<Id20>)> {
+) -> Result<(Transport, Option<Id20>, bool)> {
     if policy == EncryptionPolicy::Off {
-        return Ok(((read, write), None));
+        return Ok(((read, write), None, false));
     }
     let mut prefix = [0; 20];
     read.read_exact(&mut prefix).await?;
@@ -202,7 +202,7 @@ pub(crate) async fn accept(
         if policy == EncryptionPolicy::Required {
             return Err(MseError::Plaintext);
         }
-        return Ok(((prepend(prefix.to_vec(), read), write), None));
+        return Ok(((prepend(prefix.to_vec(), read), write), None, false));
     }
 
     let secret = exchange(&mut read, &mut write, Some(prefix), spawner).await?;
@@ -238,7 +238,11 @@ pub(crate) async fn accept(
     } else {
         (read, write)
     };
-    Ok(((prepend(initial, read), write), Some(hash)))
+    Ok((
+        (prepend(initial, read), write),
+        Some(hash),
+        method == ENCRYPTED,
+    ))
 }
 
 fn prepend(bytes: Vec<u8>, read: BoxAsyncReadVectored) -> BoxAsyncReadVectored {
@@ -335,7 +339,7 @@ mod tests {
             assert_eq!(response, payload);
         };
         let server = async {
-            let ((mut reader, mut writer), negotiated) = accept(
+            let ((mut reader, mut writer), negotiated, encrypted) = accept(
                 br,
                 bw,
                 EncryptionPolicy::Required,
@@ -345,6 +349,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(negotiated, Some(hash));
+            assert!(encrypted);
             let mut received = [0; 68];
             reader.read_exact(&mut received).await.unwrap();
             assert_eq!(received, initial);
@@ -375,7 +380,8 @@ mod tests {
             if policy == EncryptionPolicy::Required {
                 assert!(matches!(result, Err(MseError::Plaintext)));
             } else {
-                let ((mut r, _), hash) = result.unwrap();
+                let ((mut r, _), hash, encrypted) = result.unwrap();
+                assert!(!encrypted);
                 assert!(hash.is_none());
                 let mut prefix = [0; 20];
                 r.read_exact(&mut prefix).await.unwrap();

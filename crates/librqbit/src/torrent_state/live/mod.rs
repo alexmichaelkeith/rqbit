@@ -536,6 +536,7 @@ impl TorrentStateLive {
             addr: checked_peer.addr,
             incoming: true,
             on_bitfield_notify: Default::default(),
+            traffic: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             state: self.clone(),
             tx,
@@ -606,6 +607,7 @@ impl TorrentStateLive {
             addr,
             incoming: false,
             on_bitfield_notify: Default::default(),
+            traffic: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(if addr == web_seed::SEED {
                 1
             } else {
@@ -797,9 +799,19 @@ impl TorrentStateLive {
         TimedExistence::new(timeit(reason, || self._locked.write()), reason)
     }
 
-    fn set_peer_live(&self, handle: PeerHandle, h: Handshake, connection_kind: ConnectionKind) {
+    fn set_peer_live(
+        &self,
+        handle: PeerHandle,
+        h: Handshake,
+        connection_kind: ConnectionKind,
+        wire: peer::stats::wire::Wire,
+    ) {
         self.peers.with_peer_mut(handle, "set_peer_live", |p| {
             p.connecting_to_live(h.peer_id, &self.peers, connection_kind);
+            // Incoming connections were already admitted before replying.
+            if let Some(live) = p.get_live_mut() {
+                live.wire = Some(wire);
+            }
         });
     }
 
@@ -890,13 +902,25 @@ impl TorrentStateLive {
     }
 
     pub fn per_peer_stats_snapshot(&self, filter: PeerStatsFilter) -> PeerStatsSnapshot {
+        // Release the choker lock before visiting the peer map.
+        let (slots, optimistic) = self.choker.lock().selected();
         PeerStatsSnapshot {
             peers: self
                 .peers
                 .states
                 .iter()
                 .filter(|e| filter.state.matches(e.value().get_state()))
-                .map(|e| (e.key().to_string(), e.value().into()))
+                .map(|e| {
+                    (
+                        e.key().to_string(),
+                        peer::stats::snapshot::PeerStats::capture(
+                            e.value(),
+                            self.lengths.total_pieces() as usize,
+                            slots.contains(e.key()),
+                            optimistic == Some(*e.key()),
+                        ),
+                    )
+                })
                 .collect(),
         }
     }
@@ -1211,6 +1235,7 @@ struct PeerHandler {
 
     addr: SocketAddr,
     incoming: bool,
+    traffic: Arc<Mutex<peer::stats::wire::Traffic>>,
     tx: PeerTx,
 
     first_message_received: AtomicBool,
@@ -1333,8 +1358,22 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(len)
     }
 
-    fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
-        self.state.set_peer_live(self.addr, handshake, ckind);
+    fn on_handshake(
+        &self,
+        handshake: Handshake,
+        ckind: ConnectionKind,
+        encrypted: bool,
+    ) -> anyhow::Result<()> {
+        self.state.set_peer_live(
+            self.addr,
+            handshake,
+            ckind,
+            peer::stats::wire::Wire {
+                incoming: self.incoming,
+                encrypted,
+                traffic: self.traffic.clone(),
+            },
+        );
         Ok(())
     }
 
@@ -1350,6 +1389,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_uploaded_bytes(&self, bytes: u32) {
+        self.traffic.lock().record(0, u64::from(bytes));
         self.state
             .shared
             .transfers
@@ -1790,25 +1830,12 @@ impl PeerHandler {
                 let Some(piece) = self.state.lengths.validate_piece_index(have) else {
                     return;
                 };
-                match live.bitfield.get_mut(have as usize) {
-                    Some(v) if *v => return,
-                    Some(mut v) => {
-                        *v = true;
-                        if let Ok(pieces) = self.state.lock_write("peer have").get_pieces_mut() {
-                            pieces.peer_have(piece);
-                        }
-                    }
-                    None => {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "received have {} out of range",
-                            have
-                        );
-                        return;
-                    }
-                };
+                if !live.mark_have(have as usize) {
+                    return;
+                }
+                if let Ok(pieces) = self.state.lock_write("peer have").get_pieces_mut() {
+                    pieces.peer_have(piece);
+                }
                 trace!("updated bitfield with have={}", have);
                 self.state
                     .peers
@@ -1854,7 +1881,7 @@ impl PeerHandler {
                     pieces.change_availability(&live.bitfield, false);
                     pieces.change_availability(&bf, true);
                 }
-                live.bitfield = bf;
+                live.replace_bitfield(bf, self.state.lengths.total_pieces() as usize);
                 self.state
                     .peers
                     .update_seeder_flag(live, self.state.lengths.total_pieces() as usize);
@@ -1915,6 +1942,7 @@ impl PeerHandler {
                     })
                     .ok()
                     .ok_or(Error::PeerTaskDead)?;
+                    h.traffic.lock().interested = new_value;
                     current = new_value;
                 }
                 Ok(())
@@ -2066,6 +2094,7 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
+        self.traffic.lock().peer_choking = true;
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
         self.notify_request_slots_changed();
     }
@@ -2089,6 +2118,7 @@ impl PeerHandler {
     }
 
     fn on_i_am_unchoked(&self) {
+        self.traffic.lock().peer_choking = false;
         trace!("we are unchoked");
         self.lock_flow_control("i_am_choked = false").i_am_choked = false;
         self.notify_request_slots_changed();
@@ -2112,6 +2142,7 @@ impl PeerHandler {
         };
 
         // Peer chunk/byte counters.
+        self.traffic.lock().record(piece.len() as u64, 0);
         self.counters
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
