@@ -132,7 +132,9 @@ impl TrackerScrape {
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|_| ScrapeError::Transport)?;
-        let bytes = response.bytes().await.map_err(|_| ScrapeError::Transport)?;
+        let bytes = super::read_body(response)
+            .await
+            .map_err(|_| ScrapeError::Transport)?;
         parse(&bytes, hash)
     }
 }

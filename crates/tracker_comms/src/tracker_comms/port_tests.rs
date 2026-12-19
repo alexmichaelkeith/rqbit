@@ -339,3 +339,142 @@ async fn stop_during_unresponsive_announce_has_a_deadline() {
     .unwrap();
     cancel.cancel();
 }
+
+#[test]
+fn tracker_messages_redact_overlapping_encoded_fields_before_truncation() {
+    let url = Url::parse(
+        "http://user:example%2Bvalue@localhost/path%2Bkey/announce?x=foo&y=foobar&z=one%26two",
+    )
+    .unwrap();
+    let message_text =
+        "user example+value example%2Bvalue path+key path%2Bkey foobar one%26two one&two";
+    assert_eq!(message(&url, message_text), ["[redacted]"; 8].join(" "));
+    let long = format!("{}foobar", "X".repeat(510));
+    assert!(!message(&url, &long).contains("fo"));
+}
+
+#[tokio::test]
+async fn tracker_switch_scopes_opaque_id_and_retires_previous_registration() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let (seen, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let first = b"d8:intervali3600e5:peers0:10:tracker id3:a&+e";
+        let refused = b"d14:failure reason4:busye";
+        let backup = b"d8:intervali3600e5:peers0:10:tracker id2:bBe";
+        let regular = b"d8:intervali3600e5:peers0:e";
+        for body in [first.as_slice(), refused, backup, regular, regular, regular] {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buffer).await?;
+                anyhow::ensure!(n > 0);
+                request.extend_from_slice(&buffer[..n]);
+            }
+            let target = std::str::from_utf8(&request)?
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let url = Url::parse(&format!("http://localhost{target}"))?;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await?;
+            socket.write_all(body).await?;
+            seen.send(url)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let cancel = CancellationToken::new();
+    let comms = Arc::new(TrackerComms::new(
+        Id20::new([0; 20]),
+        Id20::new([1; 20]),
+        Box::new(()),
+        None,
+        watch::channel(Some(41000)).1,
+        reqwest::Client::builder().no_proxy().build()?,
+        UdpTrackerClient::new(cancel.clone(), None).await?,
+        None,
+    ));
+    let (_peers, handle) = comms
+        .start_tiers(
+            vec![vec![base.join("primary")?], vec![base.join("backup")?]],
+            true,
+            cancel.child_token(),
+        )
+        .unwrap();
+    let mut handle = Some(handle);
+    for (index, (path, event, id)) in [
+        ("/primary", Some("started"), None),
+        ("/primary", None, Some("a&+")),
+        ("/backup", Some("started"), None),
+        ("/primary", Some("stopped"), Some("a&+")),
+        ("/backup", None, Some("bB")),
+        ("/backup", Some("stopped"), Some("bB")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let url = timeout(Duration::from_secs(4), rx.recv())
+            .await?
+            .context("fake tracker ended")?;
+        let fields = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(url.path(), path);
+        assert_eq!(fields.get("event").map(|s| s.as_ref()), event);
+        assert_eq!(fields.get("trackerid").map(|s| s.as_ref()), id);
+        match index {
+            0 | 3 => handle.as_ref().unwrap().reannounce(),
+            4 => handle.take().unwrap().stop().await,
+            _ => {}
+        }
+    }
+    server.await??;
+    cancel.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracker_response_limit_applies_to_fixed_and_chunked_bodies() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for chunked in [false, true] {
+            let (mut socket, _) = listener.accept().await?;
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).await?;
+            let len = MAX_TRACKER_BYTES + 1;
+            let header = if chunked {
+                format!("Transfer-Encoding: chunked\r\n\r\n{len:x}\r\n")
+            } else {
+                format!("Content-Length: {len}\r\n\r\n")
+            };
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{header}").as_bytes())
+                .await?;
+            if chunked {
+                socket.write_all(&vec![0; len]).await?;
+                let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .build()?;
+    for _ in 0..2 {
+        let response = client.get(format!("http://{addr}/announce")).send().await?;
+        assert_eq!(
+            read_body(response).await.unwrap_err().to_string(),
+            "tracker response is too large"
+        );
+    }
+    server.await??;
+    Ok(())
+}

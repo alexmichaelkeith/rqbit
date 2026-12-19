@@ -190,6 +190,7 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    tracker_client: reqwest::Client,
     pub(crate) web_seed_client: Option<reqwest::Client>,
     web_seed_origins: Vec<url::Url>,
     resolver: Option<Arc<dyn HostResolver>>,
@@ -936,6 +937,16 @@ impl Session {
             };
             let reqwest_client = http_builder()?.build()
                 .context("error building HTTP(S) client")?;
+            // Follow local path changes only. An announce redirect to another
+            // origin could disclose a private torrent's identity or passkey.
+            let tracker_client = http_builder()?.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 || attempt.previous().first()
+                    .is_some_and(|first| first.origin() != attempt.url().origin()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })).referer(false).build().context("error building tracker HTTP client")?;
             let web_seed_client = if opts.web_seed_origins.is_empty() {
                 None
             } else {
@@ -1025,6 +1036,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                tracker_client,
                 web_seed_client,
                 web_seed_origins: opts.web_seed_origins.into_iter()
                     .filter(|u| opts.encryption != crate::EncryptionPolicy::Required || u.scheme() == "https")
@@ -1993,7 +2005,7 @@ impl Session {
             live.tracker_stats(),
             shared.options.force_tracker_interval,
             self.announce_port_tx.subscribe(),
-            self.reqwest_client.clone(),
+            self.tracker_client.clone(),
             self.udp_tracker_client.clone(),
             self.resolver.clone(),
         ));
@@ -2023,7 +2035,7 @@ impl Session {
             Box::new(()),
             force_tracker_interval,
             self.announce_port_tx.subscribe(),
-            self.reqwest_client.clone(),
+            self.tracker_client.clone(),
             self.udp_tracker_client.clone(),
             self.resolver.clone(),
         );

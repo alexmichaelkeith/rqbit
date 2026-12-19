@@ -41,21 +41,77 @@ pub use scrape::{ScrapeError, TrackerCounts, TrackerScrape, TrackerStatus};
 #[error("tracker failure")]
 pub(crate) struct TrackerFailure(pub String);
 
+// Announce and single-hash scrape responses should be small. Enforce the
+// same bound on decoded chunks even when no Content-Length is present.
+const MAX_TRACKER_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_body(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_TRACKER_BYTES as u64)
+    {
+        anyhow::bail!("tracker response is too large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_TRACKER_BYTES - bytes.len() {
+            anyhow::bail!("tracker response is too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 fn message(url: &Url, text: &str) -> String {
-    let mut text: String = text.chars().take(512).filter(|c| !c.is_control()).collect();
-    // Tracker errors sometimes echo the passkey in a path or query.
-    for part in url
+    // Redact both the encoded URL and decoded values before truncation.
+    // Mark spans in the original message so overlapping fields cannot
+    // obscure a longer match or expand a prior replacement.
+    if text.len() > 4096 || url.as_str().len() > 16 * 1024 {
+        return "Tracker message omitted".into();
+    }
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let mut sensitive = vec![false; text.len()];
+    let mut mark = |part: &str| {
+        if part.is_empty() {
+            return;
+        }
+        for (start, _) in text.match_indices(part) {
+            sensitive[start..start + part.len()].fill(true);
+        }
+    };
+    let fields = url
         .path_segments()
         .into_iter()
         .flatten()
-        .filter(|s| !s.is_empty() && !s.starts_with("announce"))
-    {
-        text = text.replace(part, "[redacted]");
+        .filter(|v| !matches!(*v, "announce" | "announce.php"))
+        .chain([url.username()])
+        .chain(url.password())
+        .chain(
+            url.query()
+                .into_iter()
+                .flat_map(|q| q.split('&'))
+                .map(|p| p.split_once('=').map_or(p, |(_, v)| v)),
+        );
+    for value in fields {
+        mark(value);
+        if let Ok(decoded) = urlencoding::decode(value) {
+            mark(&decoded);
+        }
     }
-    for (_, value) in url.query_pairs().filter(|(_, v)| !v.is_empty()) {
-        text = text.replace(value.as_ref(), "[redacted]");
+    for (_, value) in url.query_pairs() {
+        mark(&value);
     }
-    text.chars().take(512).collect()
+    let mut output = String::new();
+    let mut redacting = false;
+    for (i, c) in text.char_indices() {
+        if !sensitive[i] {
+            output.push(c);
+        } else if !redacting {
+            output.push_str("[redacted]");
+        }
+        redacting = sensitive[i];
+    }
+    output.chars().take(512).collect()
 }
 
 pub struct TrackerComms {
@@ -68,6 +124,8 @@ pub struct TrackerComms {
     reqwest_client: reqwest::Client,
     resolver: Option<Arc<dyn HostResolver>>,
     key: u32,
+    // IDs are opaque and scoped to this torrent and exact announce URL.
+    tracker_ids: parking_lot::Mutex<std::collections::HashMap<Url, String>>,
 }
 
 #[derive(Default)]
@@ -326,6 +384,7 @@ impl TrackerComms {
             udp,
             resolver,
             key: rand::random(),
+            tracker_ids: Default::default(),
         }
     }
 
@@ -477,8 +536,17 @@ impl TrackerComms {
                         );
                         *active_url.lock() = Some(url.clone());
                         let switched = active.is_some() && starting;
-                        active = Some(url.clone());
+                        let previous = active.replace(url.clone());
                         self.stats.on_peers(switched, &response.peers);
+                        if let Some(previous) = previous.filter(|_| switched) {
+                            // Retire the old registration without letting a failed
+                            // tracker block peer delivery or the new lifecycle.
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(750),
+                                self.announce(&previous, Some(Event::Stopped), port),
+                            )
+                            .await;
+                        }
                         // Move the winner to the front without reordering other URLs.
                         tier[..=i].rotate_right(1);
                         success = Some((response, sent));
@@ -543,7 +611,15 @@ impl TrackerComms {
                     )
                     .await;
                 }
-                let _ = self.announce(url, Some(Event::Stopped), port).await;
+                // A stop during failover can race an unacknowledged start.
+                // Both registrations must fit within the same shutdown budget.
+                let main = self.announce(url, Some(Event::Stopped), port);
+                let pending = async {
+                    if let Some(next) = pending_start.as_ref().filter(|next| *next != url) {
+                        let _ = self.announce(next, Some(Event::Stopped), port).await;
+                    }
+                };
+                let _ = tokio::join!(main, pending);
             }
         };
         let _ = tokio::time::timeout(STOP_DEADLINE, finish).await;
@@ -594,6 +670,7 @@ impl TrackerComms {
         } else {
             event
         };
+        let tracker_id = self.tracker_ids.lock().get(tracker_url).cloned();
         let request = tracker_comms_http::TrackerRequest {
             info_hash: &self.info_hash,
             peer_id: &self.peer_id,
@@ -607,7 +684,7 @@ impl TrackerComms {
             ip: None,
             numwant: None,
             key: Some(self.key),
-            trackerid: None,
+            trackerid: tracker_id.as_deref(),
         };
 
         debug!(
@@ -627,7 +704,7 @@ impl TrackerComms {
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
-        let bytes = response.bytes().await?;
+        let bytes = read_body(response).await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -642,6 +719,19 @@ impl TrackerComms {
             })?
             .0;
 
+        if let Some(id) = response.tracker_id.filter(|v| v.0.len() <= 1024) {
+            self.tracker_ids.lock().insert(
+                tracker_url.clone(),
+                urlencoding::encode_binary(id.as_ref()).into_owned(),
+            );
+        }
+        // Keep Instant arithmetic representable for arbitrary wire integers.
+        let minimum = response.min_interval.unwrap_or(0).min(u64::from(u32::MAX));
+        let interval = response
+            .interval
+            .min(u64::from(u32::MAX))
+            .max(minimum)
+            .max(5);
         Ok(AnnounceResponse {
             counts: TrackerCounts {
                 seeders: response.complete,
@@ -654,13 +744,8 @@ impl TrackerComms {
                 .map(|msg| message(tracker_url, &String::from_utf8_lossy(msg.as_ref()))),
             peers: response.iter_peers().collect(),
             interval: AnnounceIntervals {
-                regular: Duration::from_secs(
-                    response
-                        .interval
-                        .max(response.min_interval.unwrap_or(0))
-                        .max(5),
-                ),
-                minimum: Duration::from_secs(response.min_interval.unwrap_or(0)),
+                regular: Duration::from_secs(interval),
+                minimum: Duration::from_secs(minimum),
             },
         })
     }

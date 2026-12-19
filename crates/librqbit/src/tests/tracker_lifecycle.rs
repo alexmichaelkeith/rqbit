@@ -1862,3 +1862,69 @@ async fn v2_hybrid_upgrades_only_with_consent_and_matching_identity() -> anyhow:
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_tracker_redirect_cannot_leave_the_announced_origin() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let redirect = format!("http://{}/unexpected", other.local_addr()?);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let data = metainfo(&format!("http://{}", listener.local_addr()?));
+    let server = tokio::spawn(async move {
+        for expected in ["/unavailable", "/backup", "/backup"] {
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert!(line.starts_with(&format!("GET {expected}?")));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "d8:intervali3600e5:peers0:e";
+            let response = if expected == "/unavailable" {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            reader.get_mut().write_all(response.as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(dir.path().into(), isolated()).await?;
+    let t = session
+        .add_torrent(AddTorrent::from_bytes(data), None)
+        .await?
+        .into_handle()
+        .context("torrent")?;
+    timeout(Duration::from_secs(4), async {
+        while t.stats().trackers.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        t.stats()
+            .trackers
+            .iter()
+            .filter(|s| s.failure.is_some())
+            .count(),
+        1
+    );
+    session.stop().await;
+    timeout(Duration::from_secs(3), server).await???;
+    assert!(
+        timeout(Duration::from_millis(100), other.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

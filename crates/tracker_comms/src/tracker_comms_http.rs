@@ -142,7 +142,7 @@ pub struct TrackerResponse<'a> {
     #[allow(dead_code)]
     #[serde(rename = "min interval")]
     pub min_interval: Option<u64>,
-    #[allow(dead_code)]
+    #[serde(rename = "tracker id", alias = "tracker_id", borrow)]
     pub tracker_id: Option<ByteBuf<'a>>,
     pub incomplete: Option<u64>,
     pub downloaded: Option<u64>,
