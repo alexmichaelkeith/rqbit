@@ -608,7 +608,17 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let result = rt.block_on(async_main(opts, token.clone()));
+    #[cfg(target_os = "windows")]
+    {
+        let token = token.clone();
+        rt.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                token.cancel();
+            }
+        });
+    }
+
+    let result = rt.block_on(async_main(opts, token));
     if let Err(e) = result.as_ref() {
         error!("error running rqbit: {e:?}");
     }
@@ -637,7 +647,27 @@ async fn parse_trackers_file(filename: &str) -> anyhow::Result<HashSet<url::Url>
     Ok(trackers)
 }
 
-async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result<()> {
+async fn async_main(opts: Opts, cancel: CancellationToken) -> anyhow::Result<()> {
+    // Signals stop the front end first. Tracker sockets, disk writers and
+    // persistence must stay alive until the final announces and checkpoint.
+    let mut running = None;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(()),
+        result = run_command(opts, cancel.clone(), &mut running) => result,
+    };
+    cancel.cancel();
+    if let Some(session) = running {
+        session.stop().await;
+    }
+    result
+}
+
+async fn run_command(
+    mut opts: Opts,
+    cancel: CancellationToken,
+    running: &mut Option<Arc<Session>>,
+) -> anyhow::Result<()> {
     let log_config = init_logging(InitLoggingOptions {
         default_rust_log_value: Some(match opts.log_level.unwrap_or(LogLevel::Info) {
             LogLevel::Trace => "trace",
@@ -755,7 +785,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         concurrent_init_limit: Some(opts.concurrent_init_limit),
         root_span: None,
         fastresume: false,
-        cancellation_token: Some(cancel.clone()),
+        cancellation_token: None,
         #[cfg(feature = "disable-upload")]
         disable_upload: opts.disable_upload,
         ratelimits: LimitsConfig {
@@ -849,6 +879,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                     Session::new_with_opts(PathBuf::from(&start_opts.output_folder), sopts)
                         .await
                         .context("error initializing rqbit session")?;
+                *running = Some(session.clone());
                 spawn_stats_printer(session.clone());
 
                 if let Some(watch_folder) = start_opts.watch_folder.as_ref() {
@@ -916,6 +947,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             )
             .await
             .context("error initializing rqbit session")?;
+            *running = Some(session.clone());
 
             librqbit_spawn(
                 trace_span!("stats_printer"),
@@ -994,21 +1026,14 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 if download_opts.exit_on_finish {
                     let results =
                         futures::future::join_all(handles.iter().map(|h| h.wait_until_completed()));
-                    let results = tokio::select! {
-                        _ = cancel.cancelled() => {
-                            bail!("cancelled");
-                        },
-                        r = results => r
-                    };
+                    let results = results.await;
                     if results.iter().any(|r| r.is_err()) {
                         anyhow::bail!("some downloads failed")
                     }
                     info!("All downloads completed, exiting");
                     Ok(())
                 } else {
-                    // Sleep forever.
-                    cancel.cancelled().await;
-                    bail!("cancelled");
+                    std::future::pending().await
                 }
             } else {
                 anyhow::bail!("no torrents were added")
@@ -1049,6 +1074,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             let session = Session::new_with_opts(PathBuf::new(), sopts)
                 .await
                 .context("error initializing rqbit session")?;
+            *running = Some(session.clone());
 
             let http_api_fut = start_http_api(
                 cancel,

@@ -5129,6 +5129,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "size_format",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

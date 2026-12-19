@@ -63,5 +63,10 @@ gethostname.workspace = true
 url.workspace = true
 librqbit-dualstack-sockets.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["signal"] }
+
 [dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
 futures.workspace = true
