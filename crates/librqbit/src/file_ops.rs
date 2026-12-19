@@ -225,6 +225,18 @@ impl<'a> FileOps<'a> {
         Ok(have_pieces)
     }
 
+    // File offsets are monotone. Seeking directly to the first overlapping
+    // file avoids walking every preceding episode on each 16 KiB upload.
+    fn first_file(&self, offset: &mut u64) -> usize {
+        let first = self
+            .file_infos
+            .partition_point(|fi| fi.offset_in_torrent + fi.len <= *offset);
+        if let Some(file) = self.file_infos.get(first) {
+            *offset -= file.offset_in_torrent;
+        }
+        first
+    }
+
     pub fn check_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {
         if cfg!(feature = "_disable_disk_write_net_benchmark") {
             return Ok(true);
@@ -237,10 +249,14 @@ impl<'a> FileOps<'a> {
 
         let mut piece_remaining_bytes = piece_length as usize;
 
-        for (file_idx, fi) in self.file_infos.iter().enumerate() {
+        for (file_idx, fi) in self
+            .file_infos
+            .iter()
+            .enumerate()
+            .skip(self.first_file(&mut absolute_offset))
+        {
             let file_len = fi.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
+            if file_len == 0 {
                 continue;
             }
             let file_remaining_len = file_len - absolute_offset;
@@ -310,10 +326,14 @@ impl<'a> FileOps<'a> {
         let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
         let mut buf = result_buf;
 
-        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
+        for (file_idx, file_info) in self
+            .file_infos
+            .iter()
+            .enumerate()
+            .skip(self.first_file(&mut absolute_offset))
+        {
             let file_len = file_info.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
+            if file_len == 0 {
                 continue;
             }
             let file_remaining_len = file_len - absolute_offset;
@@ -354,10 +374,14 @@ impl<'a> FileOps<'a> {
         let mut absolute_offset = self.torrent.lengths().chunk_absolute_offset(chunk_info);
         let mut data = DoubleBufHelper::new(data.data().0, data.data().1);
 
-        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
+        for (file_idx, file_info) in self
+            .file_infos
+            .iter()
+            .enumerate()
+            .skip(self.first_file(&mut absolute_offset))
+        {
             let file_len = file_info.len;
-            if absolute_offset > file_len {
-                absolute_offset -= file_len;
+            if file_len == 0 {
                 continue;
             }
 

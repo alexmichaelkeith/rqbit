@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 
+use librqbit_core::lengths::ChunkInfo;
 use peer_binary_protocol::Message;
+use tokio_util::sync::CancellationToken;
+
+pub(super) const MAX_REQUESTS: usize = 250;
 use rand::seq::IteratorRandom;
 use tokio::time::Instant;
 
@@ -18,6 +22,7 @@ const RECHOKE: Duration = Duration::from_secs(10);
 const ROTATE: Duration = Duration::from_secs(30);
 
 struct Candidate {
+    pending: HashMap<ChunkInfo, CancellationToken>,
     tx: PeerTx,
     counters: Arc<AtomicPeerCounters>,
     sampled: Instant,
@@ -44,7 +49,12 @@ impl Candidate {
         (u128::from(delta) * 1000 / elapsed).min(u128::from(u64::MAX)) as u64
     }
 
-    fn signal(&self, unchoke: bool) {
+    fn signal(&mut self, unchoke: bool) {
+        if !unchoke {
+            for (_, cancel) in self.pending.drain() {
+                cancel.cancel();
+            }
+        }
         let _ = self.tx.send(WriterRequest::Message(if unchoke {
             Message::Unchoke
         } else {
@@ -61,6 +71,49 @@ pub(super) struct Choker {
 }
 
 impl Choker {
+    /// Bound outstanding requests even while the upload rate is very low.
+    pub(super) fn queue(
+        &mut self,
+        peer: SocketAddr,
+        chunk: ChunkInfo,
+    ) -> Option<CancellationToken> {
+        if !self.allows(peer) {
+            return None;
+        }
+        let requests = &mut self.interested.get_mut(&peer)?.pending;
+        if requests.len() >= MAX_REQUESTS || requests.contains_key(&chunk) {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        requests.insert(chunk, cancel.clone());
+        Some(cancel)
+    }
+
+    pub(super) fn cancel(&mut self, peer: SocketAddr, chunk: &ChunkInfo) {
+        if let Some(token) = self
+            .interested
+            .get_mut(&peer)
+            .and_then(|p| p.pending.remove(chunk))
+        {
+            token.cancel();
+        }
+    }
+
+    pub(super) fn start_read(
+        &mut self,
+        peer: SocketAddr,
+        chunk: &ChunkInfo,
+        cancel: &CancellationToken,
+    ) -> bool {
+        // A new request for the same block may have replaced a cancelled one.
+        !cancel.is_cancelled()
+            && self.allows(peer)
+            && self
+                .interested
+                .get_mut(&peer)
+                .is_some_and(|p| p.pending.remove(chunk).is_some())
+    }
+
     pub(super) fn allows(&self, addr: SocketAddr) -> bool {
         self.slots.contains(&addr)
     }
@@ -73,6 +126,7 @@ impl Choker {
         now: Instant,
     ) {
         self.interested.entry(addr).or_insert_with(|| Candidate {
+            pending: HashMap::new(),
             tx: tx.clone(),
             counters: counters.clone(),
             sampled: now,
@@ -83,7 +137,7 @@ impl Choker {
     }
 
     pub(super) fn remove(&mut self, addr: SocketAddr, now: Instant) {
-        if let Some(candidate) = self.interested.remove(&addr)
+        if let Some(mut candidate) = self.interested.remove(&addr)
             && self.slots.remove(&addr)
         {
             candidate.signal(false);
@@ -106,7 +160,7 @@ impl Choker {
                 break;
             };
             self.slots.insert(addr);
-            self.interested[&addr].signal(true);
+            self.interested.get_mut(&addr).unwrap().signal(true);
             if self.slots.len() == UPLOAD_SLOTS && self.optimistic.is_none() {
                 self.optimistic = Some((addr, now));
             }
@@ -152,10 +206,10 @@ impl Choker {
             next.insert(peer);
         }
         for addr in self.slots.difference(&next) {
-            self.interested[addr].signal(false);
+            self.interested.get_mut(addr).unwrap().signal(false);
         }
         for addr in next.difference(&self.slots) {
-            self.interested[addr].signal(true);
+            self.interested.get_mut(addr).unwrap().signal(true);
         }
         self.slots = next;
     }
@@ -181,6 +235,31 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         ([127, 0, 0, 1], port).into()
+    }
+
+    #[test]
+    fn queued_upload_cancel_and_reissue_do_not_consume_the_new_request() {
+        use librqbit_core::lengths::Lengths;
+        let lengths = Lengths::new(16384, 16384).unwrap();
+        let chunk = lengths
+            .iter_chunk_infos(lengths.validate_piece_index(0).unwrap())
+            .next()
+            .unwrap();
+        let mut c = Choker::default();
+        let peer = addr(1);
+        let (tx, _rx) = unbounded_channel();
+        c.interested(peer, &tx, &Arc::default(), Instant::now());
+        let old = c.queue(peer, chunk).unwrap();
+        assert!(c.queue(peer, chunk).is_none());
+        c.cancel(peer, &chunk);
+        let new = c.queue(peer, chunk).unwrap();
+        assert!(old.is_cancelled());
+        assert!(!c.start_read(peer, &chunk, &old));
+        assert!(c.start_read(peer, &chunk, &new));
+        assert!(!c.start_read(peer, &chunk, &new));
+        let pending = c.queue(peer, chunk).unwrap();
+        c.remove(peer, Instant::now());
+        assert!(pending.is_cancelled());
     }
 
     #[test]

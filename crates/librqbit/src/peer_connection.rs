@@ -45,6 +45,13 @@ pub trait PeerConnectionHandler {
     async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()>;
     fn should_transmit_have(&self, id: ValidPieceIndex) -> bool;
     fn on_uploaded_bytes(&self, bytes: u32);
+    fn start_upload(
+        &self,
+        _chunk: &ChunkInfo,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        false
+    }
     fn may_upload(&self) -> bool {
         false
     }
@@ -65,7 +72,7 @@ pub enum WriterRequest {
     Message(Message<'static>),
     UtMetadata(UtMetadata<ByteBufOwned>),
     UtPex(UtPex<ByteBufOwned>),
-    ReadChunkRequest(ChunkInfo),
+    ReadChunkRequest(ChunkInfo, tokio_util::sync::CancellationToken),
     Disconnect(anyhow::Result<()>),
 }
 
@@ -428,9 +435,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         Message::Extended(ExtendedMessage::UtPex(ut_pex.as_borrowed()))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
-                    WriterRequest::ReadChunkRequest(chunk) => {
+                    WriterRequest::ReadChunkRequest(chunk, cancel) => {
                         // Choking a peer invalidates requests queued behind a rate limiter.
-                        if !self.handler.may_upload() {
+                        if !self.handler.start_upload(&chunk, &cancel) {
                             continue;
                         }
                         #[allow(unused_mut)]

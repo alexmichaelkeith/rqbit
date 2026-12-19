@@ -213,10 +213,8 @@ pub struct TorrentStateLive {
     pub(crate) streams: Arc<TorrentStreams>,
     have_broadcast_tx: tokio::sync::broadcast::Sender<ValidPieceIndex>,
 
-    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<(
-        tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-        ChunkInfo,
-    )>,
+    ratelimit_upload_tx: tokio::sync::mpsc::Sender<(PeerTx, ChunkInfo, CancellationToken)>,
+    speed_wake: Notify,
 }
 
 impl TorrentStateLive {
@@ -263,10 +261,7 @@ impl TorrentStateLive {
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
-        let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::unbounded_channel::<(
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>();
+        let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::channel(1024);
 
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
@@ -306,6 +301,7 @@ impl TorrentStateLive {
                 .map(|_| RwLock::new(()))
                 .collect(),
             ratelimit_upload_tx,
+            speed_wake: Notify::new(),
         });
 
         state.spawn(
@@ -314,25 +310,38 @@ impl TorrentStateLive {
             {
                 let state = Arc::downgrade(&state);
                 async move {
+                    let mut last = (0, 0);
+                    let mut unchanged = 0;
                     loop {
-                        let state = match state.upgrade() {
-                            Some(state) => state,
-                            None => return Ok(()),
+                        let Some(state) = state.upgrade() else {
+                            return Ok(());
                         };
                         let now = Instant::now();
-                        let stats = state.stats_snapshot();
-                        let fetched = stats.fetched_bytes;
+                        let counters = (
+                            state.stats.fetched_bytes.load(Ordering::Relaxed),
+                            state.stats.uploaded_bytes.load(Ordering::Relaxed),
+                        );
+                        if last == counters {
+                            unchanged += 1;
+                        } else {
+                            unchanged = 0;
+                            last = counters;
+                        }
                         let remaining = state
                             .lock_read("get_remaining_bytes")
                             .get_chunks()?
                             .get_remaining_bytes();
                         state
                             .down_speed_estimator
-                            .add_snapshot(fetched, Some(remaining), now);
-                        state
-                            .up_speed_estimator
-                            .add_snapshot(stats.uploaded_bytes, None, now);
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                            .add_snapshot(counters.0, Some(remaining), now);
+                        state.up_speed_estimator.add_snapshot(counters.1, None, now);
+                        // Drain the sliding window before parking. notify_one
+                        // retains its permit if a transfer races this transition.
+                        if unchanged >= 5 {
+                            state.speed_wake.notified().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             },
@@ -451,13 +460,12 @@ impl TorrentStateLive {
 
     async fn task_upload_scheduler(
         self: Arc<Self>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<(
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>,
+        mut rx: tokio::sync::mpsc::Receiver<(PeerTx, ChunkInfo, CancellationToken)>,
     ) -> crate::Result<()> {
-        while let Some((tx, ci)) = rx.recv().await {
+        while let Some((tx, ci, cancel)) = rx.recv().await {
             tokio::select! {
+                biased;
+                _=cancel.cancelled()=>continue,
                 _ = tx.closed() => {
                     continue;
                 }
@@ -467,6 +475,8 @@ impl TorrentStateLive {
             };
             if let Some(session) = self.shared.session.upgrade() {
                 tokio::select! {
+                biased;
+                _=cancel.cancelled()=>continue,
                     _ = tx.closed() => {
                         continue;
                     }
@@ -475,7 +485,7 @@ impl TorrentStateLive {
                     }
                 }
             }
-            let _ = tx.send(WriterRequest::ReadChunkRequest(ci));
+            let _ = tx.send(WriterRequest::ReadChunkRequest(ci, cancel));
         }
         Ok(())
     }
@@ -1161,8 +1171,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
             Message::Have(h) => self.on_have(h),
             Message::NotInterested => self.update_peer_interest(false),
-            Message::Cancel(_) => {
-                trace!("received \"cancel\", but we don't process it yet")
+            Message::Cancel(r) => {
+                if let Some(piece) = self.state.lengths.validate_piece_index(r.index)
+                    && let Some(chunk) = self
+                        .state
+                        .metadata
+                        .requested_chunk(piece, r.begin, r.length)
+                {
+                    self.state.choker.lock().cancel(self.addr, &chunk);
+                }
             }
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
                 metadata_piece_id,
@@ -1218,6 +1235,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(())
     }
 
+    fn start_upload(&self, chunk: &ChunkInfo, cancel: &CancellationToken) -> bool {
+        self.state
+            .choker
+            .lock()
+            .start_read(self.addr, chunk, cancel)
+    }
+
     fn may_upload(&self) -> bool {
         self.state.choker.lock().allows(self.addr)
     }
@@ -1235,6 +1259,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .stats
             .uploaded_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.state.speed_wake.notify_one();
         self.state
             .session_stats
             .counters
@@ -1336,6 +1361,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
+        handshake.reqq = Some(choker::MAX_REQUESTS as u32);
         if self.state.is_finished_and_no_active_streams() {
             handshake.upload_only = Some(1);
         }
@@ -1641,9 +1667,12 @@ impl PeerHandler {
             );
         }
 
-        self.state
-            .ratelimit_upload_tx
-            .send((self.tx.clone(), chunk_info))?;
+        if let Some(cancel) = self.state.choker.lock().queue(self.addr, chunk_info) {
+            self.state
+                .ratelimit_upload_tx
+                .try_send((self.tx.clone(), chunk_info, cancel))
+                .map_err(|_| anyhow::anyhow!("upload request queue full or closed"))?;
+        }
         Ok(())
     }
 
@@ -2011,6 +2040,7 @@ impl PeerHandler {
             .stats
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
+        self.state.speed_wake.notify_one();
         self.state
             .session_stats
             .counters
