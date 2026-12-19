@@ -24,7 +24,10 @@ pub struct ChunkTracker {
 
     // This has a bit set per each chunk (block) that we have written to the output file.
     // It doesn't mean it's valid yet. Used to track how much is left in each piece.
-    chunk_status: BF,
+    // A fully verified seed has no partial blocks to track. This is
+    // distinct from completion of only the selected files.
+    chunk_status: Option<BF>,
+    missing_pieces: usize,
 
     // These are the pieces that we actually have, fully checked and downloaded.
     have: BoxBitV,
@@ -168,9 +171,17 @@ impl ChunkTracker {
         // TODO: ideally this needs to be a list based on needed files, e.g.
         // last needed piece for each file. But let's keep simple for now.
 
+        let missing_pieces = have_pieces
+            .as_slice()
+            .get(..lengths.total_pieces() as usize)
+            .context("incomplete piece bitfield")?
+            .count_zeros();
         let mut ct = Self {
             v2: None,
-            chunk_status: compute_chunk_have_status(&lengths, have_pieces.as_slice())
+            missing_pieces,
+            chunk_status: (missing_pieces != 0)
+                .then(|| compute_chunk_have_status(&lengths, have_pieces.as_slice()))
+                .transpose()
                 .context("error computing chunk status")?,
             queue_pieces: needed_pieces,
             selected: selected_pieces,
@@ -282,7 +293,11 @@ impl ChunkTracker {
         }
         debug!("marking piece={} as broken", index);
         self.queue_pieces.set(index.get() as usize, true);
-        if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
+        if let Some(s) = self
+            .chunk_status
+            .as_mut()
+            .and_then(|bits| bits.get_mut(self.lengths.chunk_range(index)))
+        {
             s.fill(false);
         }
     }
@@ -296,6 +311,10 @@ impl ChunkTracker {
         self.queue_pieces.set(id, false);
         if !self.have.as_slice()[id] {
             self.have.as_slice_mut().set(id, true);
+            self.missing_pieces -= 1;
+            if self.missing_pieces == 0 {
+                self.chunk_status = None;
+            }
             let len = self.payload_bytes(idx);
             self.hns.have_bytes += len;
             if self.selected[id] {
@@ -308,8 +327,14 @@ impl ChunkTracker {
         self.queue_pieces.any()
     }
 
+    pub(crate) fn has_all_pieces(&self) -> bool {
+        self.chunk_status.is_none()
+    }
+
     pub(crate) fn chunk_received(&self, chunk: &ChunkInfo) -> bool {
-        self.chunk_status[chunk.absolute_index as usize]
+        self.chunk_status
+            .as_ref()
+            .is_none_or(|bits| bits[chunk.absolute_index as usize])
     }
 
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
@@ -331,8 +356,10 @@ impl ChunkTracker {
         wire_length: u32,
     ) -> Option<ChunkMarkingResult> {
         let storage_range = self.lengths.chunk_range(chunk_info.piece_index);
-        let chunk_range = self
-            .chunk_status
+        let Some(status) = self.chunk_status.as_mut() else {
+            return Some(ChunkMarkingResult::PreviouslyCompleted);
+        };
+        let chunk_range = status
             .get_mut(storage_range)?
             .get_mut(..wire_length.div_ceil(librqbit_core::constants::CHUNK_SIZE) as usize)?;
         if chunk_range.all() {

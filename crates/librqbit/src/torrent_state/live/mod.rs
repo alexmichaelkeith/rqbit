@@ -194,7 +194,9 @@ pub struct TorrentStateLive {
 
     pub(crate) files: FileStorage,
 
-    per_piece_locks: Vec<RwLock<()>>,
+    // Full seeds never need a write lock. Bound lock storage even for
+    // torrents with millions of pieces and a handful of active writers.
+    piece_locks: std::sync::OnceLock<Box<[RwLock<()>]>>,
 
     stats: Arc<AtomicStats>,
     trackers: Mutex<Option<tracker_comms::TrackerHandle>>,
@@ -222,6 +224,17 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    fn piece_lock(&self, piece: ValidPieceIndex) -> &RwLock<()> {
+        // Unrelated writes can serialize on a stripe. No operation holds
+        // two stripes, and stealing only attempts a non-blocking lock.
+        let locks = self.piece_locks.get_or_init(|| {
+            (0..self.lengths.total_pieces().clamp(1, 256))
+                .map(|_| RwLock::new(()))
+                .collect()
+        });
+        &locks[piece.get_usize() % locks.len()]
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options
@@ -312,9 +325,7 @@ impl TorrentStateLive {
             have_broadcast_tx,
             session_stats,
             streams: paused.streams,
-            per_piece_locks: (0..lengths.total_pieces())
-                .map(|_| RwLock::new(()))
-                .collect(),
+            piece_locks: Default::default(),
             ratelimit_upload_tx,
             speed_wake: Notify::new(),
         });
@@ -1685,11 +1696,7 @@ impl PeerHandler {
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
-                    can_steal: |p| {
-                        self.state.per_piece_locks[p.get_usize()]
-                            .try_write()
-                            .is_some()
-                    },
+                    can_steal: |p| self.state.piece_lock(p).try_write().is_some(),
                 });
 
                 match result {
@@ -2161,7 +2168,7 @@ impl PeerHandler {
 
             // Serialize competing writers for this piece. Never wait for this
             // lock under the torrent lock (stealing only uses try_write).
-            let ppl_guard = state.per_piece_locks[chunk_info.piece_index.get_usize()].write();
+            let ppl_guard = state.piece_lock(chunk_info.piece_index).write();
             let other = {
                 let g = state.lock_read("check_assignment");
                 let pieces = g.get_pieces()?;

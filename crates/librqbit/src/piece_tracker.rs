@@ -112,7 +112,11 @@ impl PieceTracker {
     /// Create a new PieceTracker wrapping the given ChunkTracker.
     pub fn new(chunks: ChunkTracker) -> Self {
         Self {
-            availability: vec![0; chunks.get_lengths().total_pieces() as usize],
+            availability: if chunks.has_all_pieces() {
+                Vec::new()
+            } else {
+                vec![0; chunks.get_lengths().total_pieces() as usize]
+            },
             rarity: None,
             priorities: Default::default(),
             picked_first: chunks.get_hns().have_bytes != 0,
@@ -144,6 +148,9 @@ impl PieceTracker {
     pub(crate) fn change_availability(&mut self, bits: &crate::type_aliases::BS, added: bool) {
         self.rarity = None;
         let len = self.availability.len();
+        if len == 0 {
+            return;
+        }
         for index in bits.iter_ones().take_while(|&i| i < len) {
             let count = &mut self.availability[index];
             *count = if added {
@@ -155,7 +162,9 @@ impl PieceTracker {
     }
 
     pub(crate) fn peer_have(&mut self, piece: ValidPieceIndex) {
-        let count = &mut self.availability[piece.get_usize()];
+        let Some(count) = self.availability.get_mut(piece.get_usize()) else {
+            return;
+        };
         let old = *count;
         *count = count.saturating_add(1);
         if let Some(index) = self.rarity.as_mut()
@@ -174,7 +183,7 @@ impl PieceTracker {
 
     pub(crate) fn set_file_priorities(&mut self, files: &FileInfos, ranks: &[crate::FilePriority]) {
         self.rarity = None;
-        if ranks.iter().all(|r| *r == crate::FilePriority::Normal) {
+        if self.chunks.has_all_pieces() || ranks.iter().all(|r| *r == crate::FilePriority::Normal) {
             self.priorities = Default::default();
             return;
         }
@@ -197,6 +206,9 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
+        if self.chunks.has_all_pieces() {
+            return AcquireResult::NoneAvailable;
+        }
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
@@ -366,6 +378,15 @@ impl PieceTracker {
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
         self.verifying.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
+        if self.chunks.has_all_pieces() {
+            // No further reservations until recheck builds a fresh tracker.
+            // Keep only verified and selected bitfields for uploads and UI.
+            self.rarity = None;
+            self.availability = Vec::new();
+            self.priorities = Default::default();
+            self.inflight.shrink_to_fit();
+            self.verifying.shrink_to_fit();
+        }
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
@@ -1009,6 +1030,47 @@ mod tests {
             peer_has_piece: |_| true,
             can_steal: |_| true,
         })
+    }
+
+    #[test]
+    fn full_seed_discards_download_tables_and_ignores_peer_bitfields() {
+        // A non-byte-aligned piece count ensures spare bits are ignored.
+        let count = 1025;
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(count));
+        let lengths = *tracker.chunks().get_lengths();
+        let mut bits =
+            BF::from_boxed_slice(vec![255; lengths.piece_bitfield_bytes()].into_boxed_slice());
+        tracker.change_availability(&bits, true);
+        let files = make_test_file_infos(count);
+        tracker.set_file_priorities(&files, &[crate::FilePriority::High]);
+        for i in 0..count {
+            let piece = lengths.validate_piece_index(i).unwrap();
+            tracker.mark_piece_hash_ok(piece);
+            assert_eq!(tracker.chunks().has_all_pieces(), i + 1 == count);
+        }
+        for _ in 0..2 {
+            assert_eq!(tracker.availability.capacity(), 0);
+            assert!(tracker.rarity.is_none() && tracker.priorities.is_empty());
+            tracker.peer_have(lengths.last_piece_id());
+            tracker.change_availability(&bits, false);
+            tracker.set_file_priorities(&files, &[crate::FilePriority::High]);
+            assert!(matches!(
+                ordinary(&mut tracker, 1),
+                AcquireResult::NoneAvailable
+            ));
+            assert_eq!(tracker.availability.capacity(), 0);
+            assert!(tracker.rarity.is_none() && tracker.priorities.is_empty());
+            let mut chunks = tracker.into_chunks();
+            let last = lengths.last_piece_id();
+            let block = lengths.iter_chunk_infos(last).next().unwrap();
+            assert!(chunks.chunk_received(&block));
+            assert!(matches!(
+                chunks.mark_chunk_downloaded(&block, block.size),
+                Some(crate::chunk_tracker::ChunkMarkingResult::PreviouslyCompleted)
+            ));
+            bits.fill(false);
+            tracker = PieceTracker::new(chunks);
+        }
     }
 
     #[test]
