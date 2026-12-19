@@ -202,9 +202,7 @@ impl TorrentMetadata {
     // BEP 52's last piece of each file can be short. Gaps in the aligned
     // storage layout are implicit and must never be requested on the wire.
     fn wire_length(&self, piece: ValidPieceIndex) -> u32 {
-        if let Some(layout) = &self.info.v2
-            && !layout.hybrid
-        {
+        if let Some(layout) = &self.info.v2 {
             return layout.pieces[piece.get() as usize].bytes;
         }
         self.lengths().piece_length(piece)
@@ -216,6 +214,21 @@ impl TorrentMetadata {
             .checked_sub(chunk.offset)?;
         chunk.size = chunk.size.min(remaining);
         (chunk.size > 0).then_some(chunk)
+    }
+
+    fn requested_chunk(
+        &self,
+        piece: ValidPieceIndex,
+        begin: u32,
+        length: u32,
+    ) -> Option<ChunkInfo> {
+        self.received_chunk(piece, begin, length).or_else(|| {
+            if !self.info.v2.as_ref().is_some_and(|v| v.hybrid) {
+                return None;
+            }
+            self.lengths()
+                .chunk_info_from_received_data(piece, begin, length)
+        })
     }
 
     fn received_chunk(&self, piece: ValidPieceIndex, begin: u32, length: u32) -> Option<ChunkInfo> {
@@ -271,6 +284,7 @@ impl TorrentMetadata {
 pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
+    pub(crate) alternate_hash: Option<Id20>,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
@@ -397,6 +411,12 @@ impl ManagedTorrent {
         let r = self.metadata.load();
         let r = r.as_ref().context("torrent is not resolved")?;
         Ok(f(r))
+    }
+
+    /// The primary wire info hash and, for validated hybrids, the other
+    /// swarm's 20-byte identifier. Both are valid for Session::get.
+    pub fn swarm_hashes(&self) -> impl Iterator<Item = Id20> + '_ {
+        std::iter::once(self.info_hash()).chain(self.shared.alternate_hash)
     }
 
     pub fn info_hash(&self) -> Id20 {

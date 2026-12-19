@@ -1,8 +1,10 @@
 use std::{net::SocketAddr, sync::Arc};
 
+mod layers;
 use bencode::from_bytes;
 use buffers::{ByteBuf, ByteBufOwned};
 use bytes::Bytes;
+use librqbit_core::Id32;
 use librqbit_core::{
     constants::CHUNK_SIZE,
     hash_id::Id20,
@@ -10,6 +12,7 @@ use librqbit_core::{
     torrent_metainfo::TorrentMetaV1Info,
 };
 use parking_lot::{Mutex, RwLock};
+use peer_binary_protocol::hashes::HashMessage;
 use peer_binary_protocol::{
     Handshake, Message,
     extended::{
@@ -30,23 +33,25 @@ use crate::{
     stream_connect::{ConnectionKind, StreamConnector},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_metainfo_from_peer(
     addr: SocketAddr,
     peer_id: Id20,
     info_hash: Id20,
+    expected_v2: Option<Id32>,
     peer_connection_options: Option<PeerConnectionOptions>,
     spawner: BlockingSpawner,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> anyhow::Result<TorrentAndInfoBytes> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<
-        Result<(TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned), bencode::DeserializeError>,
-    >();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<TorrentAndInfoBytes>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
     let handler = Handler {
         addr,
         info_hash,
         writer_tx,
+        layers: Mutex::new(None),
+        expected_v2,
         result_tx: Mutex::new(Some(result_tx)),
         locked: RwLock::new(None),
         client_name_and_version,
@@ -66,7 +71,7 @@ pub(crate) async fn read_metainfo_from_peer(
     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
 
     tokio::select! {
-        result = result_reader => Ok(result??),
+        result = result_reader => Ok(result?),
         whatever = connection_runner => match whatever {
             Ok(_) => anyhow::bail!("connection runner completed first"),
             Err(e) => Err(e.into())
@@ -112,6 +117,7 @@ impl HandlerLocked {
         &mut self,
         d: &UtMetadataData<ByteBuf>,
         info_hash: &Id20,
+        expected_v2: Option<Id32>,
     ) -> anyhow::Result<bool> {
         let piece = d.piece();
         if piece as usize >= self.total_pieces {
@@ -134,7 +140,16 @@ impl HandlerLocked {
         self.received_pieces[piece as usize] = true;
 
         if self.received_pieces.iter().all(|p| *p) {
-            // check metadata
+            if let Some(id) = expected_v2 {
+                use sha1w::{ISha256, Sha256};
+                let mut hash = Sha256::new();
+                hash.update(&self.buffer);
+                anyhow::ensure!(hash.finish() == id.0, "v2 info checksum invalid");
+                if id.truncate_for_dht() == *info_hash {
+                    return Ok(true);
+                }
+            }
+            // Check the compatibility hash too for a dual-hash magnet.
             let mut hash = Sha1::new();
             hash.update(&self.buffer);
             if hash.finish() != info_hash.0 {
@@ -147,19 +162,49 @@ impl HandlerLocked {
     }
 }
 
-pub type TorrentAndInfoBytes = (TorrentMetaV1Info<ByteBufOwned>, ByteBufOwned);
+pub(crate) type V2Data = (
+    librqbit_core::v2::V2Layout,
+    std::collections::BTreeMap<ByteBufOwned, ByteBufOwned>,
+);
+pub(crate) type TorrentAndInfoBytes = (
+    TorrentMetaV1Info<ByteBufOwned>,
+    ByteBufOwned,
+    Option<V2Data>,
+);
 
 struct Handler {
     addr: SocketAddr,
     info_hash: Id20,
     writer_tx: UnboundedSender<WriterRequest>,
-    result_tx: Mutex<
-        Option<
-            tokio::sync::oneshot::Sender<Result<TorrentAndInfoBytes, bencode::DeserializeError>>,
-        >,
-    >,
+    expected_v2: Option<Id32>,
+    layers: Mutex<Option<layers::LayerReader>>,
+    result_tx: Mutex<Option<tokio::sync::oneshot::Sender<TorrentAndInfoBytes>>>,
     locked: RwLock<Option<HandlerLocked>>,
     client_name_and_version: String,
+}
+
+impl Handler {
+    fn finish(&self, metadata: TorrentAndInfoBytes) -> anyhow::Result<()> {
+        self.result_tx
+            .lock()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("duplicate metadata"))?
+            .send(metadata)
+            .map_err(|_| anyhow::anyhow!("consumer closed"))
+    }
+
+    fn request_next_layer(&self, reader: layers::LayerReader) -> anyhow::Result<()> {
+        if let Some(req) = reader.next() {
+            *self.layers.lock() = Some(reader);
+            self.writer_tx
+                .send(WriterRequest::Message(Message::Hashes(
+                    HashMessage::Request(req),
+                )))
+                .map_err(|_| anyhow::anyhow!("peer disconnected"))
+        } else {
+            self.finish(reader.finish()?)
+        }
+    }
 }
 
 impl PeerConnectionHandler for Handler {
@@ -183,37 +228,48 @@ impl PeerConnectionHandler for Handler {
     async fn on_received_message(&self, msg: Message<'_>) -> anyhow::Result<()> {
         trace!("{}: received message: {:?}", self.addr, msg);
 
-        if let Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(utdata))) = msg {
-            let piece_ready = self
-                .locked
-                .write()
-                .as_mut()
-                .unwrap()
-                .record_piece(&utdata, &self.info_hash)?;
-            if piece_ready {
-                let buf = Bytes::from(self.locked.write().take().unwrap().buffer);
+        match msg {
+            Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Data(data))) => {
+                let mut locked = self.locked.write();
+                let state = locked
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("unsolicited metadata"))?;
+                if !state.record_piece(&data, &self.info_hash, self.expected_v2)? {
+                    return Ok(());
+                }
+                let buf = Bytes::from(locked.take().unwrap().buffer);
+                drop(locked);
+                // A btih-only magnet may still describe a hybrid. Obtain
+                // and verify the piece layers before storing its metadata.
+                if self.expected_v2.is_some() || buf.windows(15).any(|s| s == b"12:meta version") {
+                    return self.request_next_layer(layers::LayerReader::new(ByteBufOwned(buf))?);
+                }
+                use clone_to_owned::CloneToOwned;
                 let info = from_bytes::<TorrentMetaV1Info<ByteBuf>>(&buf)
-                    .map(|i| {
-                        use clone_to_owned::CloneToOwned;
-                        i.clone_to_owned(Some(&buf))
-                    })
-                    .map_err(|e| {
-                        trace!("error deserializing TorrentMetaV1Info: {e:#}");
-                        e.into_kind()
-                    })
-                    .map(|i| (i, ByteBufOwned(buf)));
-
-                self.result_tx
+                    .map_err(|e| e.into_kind())?
+                    .clone_to_owned(Some(&buf));
+                self.finish((info, ByteBufOwned(buf), None))
+            }
+            Message::Hashes(HashMessage::Hashes(request, hashes)) => {
+                let mut reader = self
+                    .layers
                     .lock()
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("oneshot is consumed"))?
-                    .send(info)
-                    .map_err(|_| {
-                        anyhow::anyhow!("torrent info deserialized, but consumer closed")
-                    })?;
+                    .ok_or_else(|| anyhow::anyhow!("unsolicited hashes"))?;
+                reader.receive(request, hashes)?;
+                self.request_next_layer(reader)
             }
+            Message::Hashes(HashMessage::Reject(_)) => {
+                anyhow::bail!("peer rejected piece layer request")
+            }
+            Message::Hashes(HashMessage::Request(req)) => self
+                .writer_tx
+                .send(WriterRequest::Message(Message::Hashes(
+                    HashMessage::Reject(req),
+                )))
+                .map_err(|_| anyhow::anyhow!("peer disconnected")),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn on_uploaded_bytes(&self, _bytes: u32) {}
@@ -235,10 +291,9 @@ impl PeerConnectionHandler for Handler {
             anyhow::bail!("peer does not support ut_metadata");
         }
 
-        self.writer_tx
-            .send(WriterRequest::Message(Message::Unchoke))?;
-        self.writer_tx
-            .send(WriterRequest::Message(Message::Interested))?;
+        if self.locked.read().is_some() || self.layers.lock().is_some() {
+            return Ok(());
+        }
 
         let inner = HandlerLocked::new(metadata_size)?;
         let total_pieces = inner.total_pieces;

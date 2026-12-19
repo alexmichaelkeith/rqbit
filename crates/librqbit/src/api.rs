@@ -216,6 +216,12 @@ impl Api {
                     let mut r = TorrentDetailsResponse {
                         id: Some(id),
                         info_hash: mgr.shared().info_hash.as_string(),
+                        v2_info_hash: mgr
+                            .metadata
+                            .load()
+                            .as_ref()
+                            .and_then(|m| m.v2_info_hash())
+                            .map(|id| id.as_string()),
                         name: mgr.name(),
                         output_folder: mgr
                             .shared()
@@ -539,6 +545,8 @@ pub struct TorrentDetailsResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<usize>,
     pub info_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_info_hash: Option<String>,
     pub name: Option<String>,
     pub output_folder: String,
 
@@ -590,6 +598,9 @@ fn make_torrent_details(
     Ok(TorrentDetailsResponse {
         id,
         info_hash: info_hash.as_string(),
+        v2_info_hash: info
+            .and_then(|i| i.v2.as_ref())
+            .map(|v| v.info_hash.as_string()),
         name: name
             .map(|s| s.to_owned())
             .or_else(|| info.and_then(|i| i.name().map(|n| n.into_owned()))),

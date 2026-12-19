@@ -656,6 +656,11 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
         #[cfg(feature = "tracing-subscriber-utils")]
         None,
     );
+    let details = api.api_torrent_details(t.id().into())?;
+    let full = t
+        .with_metadata(|m| m.v2_info_hash())?
+        .context("missing v2 hash")?;
+    assert_eq!(details.v2_info_hash, Some(full.as_string()));
     let server = tokio::spawn(HttpApi::new(api, None).make_http_api_and_run(listener, None));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -864,5 +869,223 @@ async fn v2_aligned_files_transfer_without_padding() -> anyhow::Result<()> {
     assert_eq!(h.stats().progress_bytes, 5);
     assert_eq!(h.transfer_totals().downloaded_bytes, 5);
     tokio::join!(seed.stop(), client.stop());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_magnet_resolves_full_hash_and_fetches_piece_layers() -> anyhow::Result<()> {
+    use sha1w::{ISha256, Sha256};
+    super::test_util::setup_test_logging();
+    let hash = |data: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finish()
+    };
+    let data = [vec![0xa5; 16384], vec![1, 2, 3]].concat();
+    let layer = [hash(&data[..16384]), hash(&data[16384..])].concat();
+    let root = hash(&layer);
+    let mut info = b"d9:file treed4:datad0:d6:lengthi16387e11:pieces root32:".to_vec();
+    info.extend(root);
+    info.extend(b"eee12:meta versioni2e4:name4:data12:piece lengthi16384ee");
+    let full = librqbit_core::Id32::new(hash(&info));
+    let magnet = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(full.0));
+    let torrent = [
+        b"d4:info".as_slice(),
+        &info,
+        b"12:piece layersd32:",
+        &root,
+        b"64:",
+        &layer,
+        b"ee",
+    ]
+    .concat();
+    let source = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    std::fs::write(source.path().join("data"), &data)?;
+    let opts = || SessionOptions {
+        disable_trackers: true,
+        ..isolated()
+    };
+    let seeder = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..opts()
+        },
+    )
+    .await?;
+    let seed = seeder
+        .add_torrent(
+            AddTorrent::from_bytes(torrent),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seeder")?;
+    timeout(Duration::from_secs(8), seed.wait_until_completed()).await??;
+    let client = Session::new_with_opts(dest.path().into(), opts()).await?;
+    let h = timeout(
+        Duration::from_secs(12),
+        client.add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![seeder.listen_addr().unwrap()]),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await??
+    .into_handle()
+    .context("magnet")?;
+    assert_eq!(h.with_metadata(|m| m.v2_info_hash())?, Some(full));
+    let saved = h.with_metadata(|m| m.torrent_bytes.clone())?;
+    let envelope: librqbit_core::v2::TorrentMetaV2 = bencode::from_bytes(&saved).unwrap();
+    assert_eq!(envelope.validate()?.1.info_hash, full);
+    timeout(Duration::from_secs(12), h.wait_until_completed()).await??;
+    assert_eq!(std::fs::read(dest.path().join("data"))?, data);
+    tokio::join!(seeder.stop(), client.stop());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_hybrid_both_swarm_hashes_resolve_one_handle_after_restart() -> anyhow::Result<()> {
+    use crate::SessionPersistenceConfig;
+    super::test_util::setup_test_logging();
+    let mut bytes = metainfo("http://127.0.0.1:1");
+    let key = b"7:privatei1e";
+    let at = bytes.windows(key.len()).position(|w| w == key).unwrap();
+    bytes.drain(at..at + key.len());
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    std::fs::write(src.path().join("test"), b"abc")?;
+    let seed = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let s = seed
+        .add_torrent(
+            AddTorrent::from_bytes(bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seeder")?;
+    timeout(Duration::from_secs(8), s.wait_until_completed()).await??;
+    let primary = s.info_hash();
+    let (parsed, metadata) = crate::TorrentMetadata::parse(bytes.clone())?;
+    assert_eq!(parsed, primary);
+    assert_eq!(metadata.payload_length(), 3);
+    let full = s
+        .with_metadata(|m| m.v2_info_hash())?
+        .context("missing v2")?;
+    let alternate = full.truncate_for_dht();
+    assert_ne!(primary, alternate);
+    assert_eq!(seed.get(alternate.into()).context("lookup")?.id(), s.id());
+    let open = || {
+        Session::new_with_opts(
+            dst.path().into(),
+            SessionOptions {
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let magnet = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(full.0));
+    let t = timeout(
+        Duration::from_secs(12),
+        session.add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![seed.listen_addr().unwrap()]),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await??
+    .into_handle()
+    .context("hybrid via v2")?;
+    timeout(Duration::from_secs(12), t.wait_until_completed()).await??;
+    assert_eq!(t.info_hash(), alternate);
+    assert_eq!(std::fs::read(dst.path().join("test"))?, b"abc");
+    assert!(
+        matches!(session.add_torrent(AddTorrent::from_bytes(bytes),None).await?,crate::AddTorrentResponse::AlreadyManaged(id,_) if id==t.id())
+    );
+    tokio::join!(session.stop(), seed.stop());
+    drop(t);
+    drop(session);
+    let restored = open().await?;
+    let t = restored
+        .get(primary.into())
+        .context("restored by compatibility hash")?;
+    t.wait_until_initialized().await?;
+    assert_eq!(t.info_hash(), alternate);
+    assert!(t.stats().finished);
+    restored.delete(primary.into(), false).await?;
+    assert!(restored.get(alternate.into()).is_none());
+    restored.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_hybrid_requires_both_content_hashes() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let src = tempfile::tempdir()?;
+    std::fs::write(src.path().join("test"), b"abc")?;
+    let session = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    for marker in [b"11:pieces root32:".as_slice(), b"6:pieces20:"] {
+        let mut bytes = metainfo("http://127.0.0.1:1");
+        let start = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap()
+            + marker.len();
+        bytes[start] ^= 0x01;
+        let t = session
+            .add_torrent(
+                AddTorrent::from_bytes(bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    paused: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("hybrid")?;
+        t.wait_until_initialized().await?;
+        assert!(!t.stats().finished);
+        assert_eq!(t.stats().progress_bytes, 0);
+        session.delete(t.id().into(), false).await?;
+    }
+    session.stop().await;
     Ok(())
 }

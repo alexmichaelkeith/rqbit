@@ -55,6 +55,7 @@ pub struct V2Layout {
     pub info_hash: Id32,
     pub hybrid: bool,
     pub pieces: Vec<Piece>,
+    pub trees: HashMap<Hash, FileTree>,
     pub payload_length: u64,
 }
 
@@ -191,6 +192,7 @@ impl TorrentMetaV2 {
         // expansion of that compact representation into a piece index.
         let mut duplicated_pieces = 0usize;
         let mut pieces = vec![];
+        let mut trees = HashMap::new();
         let mut layout = vec![];
         let mut offset = 0u64;
         let width = u64::from(size);
@@ -227,6 +229,7 @@ impl TorrentMetaV2 {
                 .checked_add(file.length)
                 .ok_or(Error::V2InvalidTorrent)?;
             let Some(hash) = file.root else { continue };
+            let first = pieces.len();
             if file.length <= width {
                 if layers.contains_key(hash.as_slice()) {
                     return Err(Error::V2SmallFileShouldNotHavePieceLayers);
@@ -236,6 +239,15 @@ impl TorrentMetaV2 {
                     bytes,
                     hash,
                     blocks: (bytes.div_ceil(BLOCK_SIZE) as usize).next_power_of_two(),
+                });
+                trees.entry(hash).or_insert_with(|| {
+                    FileTree::new(
+                        first as u32,
+                        file.length,
+                        blocks as u32,
+                        &pieces[first..],
+                        pad,
+                    )
                 });
                 continue;
             }
@@ -270,6 +282,15 @@ impl TorrentMetaV2 {
                 });
                 hashes.push(hash);
             }
+            trees.entry(hash).or_insert_with(|| {
+                FileTree::new(
+                    first as u32,
+                    file.length,
+                    blocks as u32,
+                    &pieces[first..],
+                    pad,
+                )
+            });
             if root(hashes, count.next_power_of_two(), pad) != hash {
                 return Err(Error::V2PieceLayersRootMismatch);
             }
@@ -338,6 +359,7 @@ impl TorrentMetaV2 {
             V2Layout {
                 info_hash,
                 hybrid,
+                trees,
                 payload_length: pieces.iter().map(|p| u64::from(p.bytes)).sum(),
                 pieces,
             },
@@ -390,6 +412,128 @@ impl PieceVerifier {
     }
 }
 
+/// The layer validated against a file root and the layers above it. Requests
+/// for lower layers use the caller's verified payload, never untrusted hashes.
+#[derive(Debug, Clone)]
+pub struct FileTree {
+    pub first_piece: u32,
+    pub piece_blocks: u32,
+    pub length: u64,
+    layer: u32,
+    nodes: Vec<Vec<Hash>>,
+}
+
+impl FileTree {
+    fn new(first_piece: u32, length: u64, piece_blocks: u32, pieces: &[Piece], pad: Hash) -> Self {
+        let layer = pieces[0].blocks.ilog2();
+        let mut nodes = vec![pieces.iter().map(|p| p.hash).collect::<Vec<_>>()];
+        let width = nodes[0].len().next_power_of_two();
+        nodes[0].resize(width, pad);
+        while nodes.last().unwrap().len() > 1 {
+            nodes.push(
+                nodes
+                    .last()
+                    .unwrap()
+                    .chunks_exact(2)
+                    .map(|pair| parent(&pair[0], &pair[1]))
+                    .collect(),
+            );
+        }
+        Self {
+            first_piece,
+            piece_blocks,
+            length,
+            layer,
+            nodes,
+        }
+    }
+
+    /// Return ordered base hashes followed by the uncached siblings toward
+    /// the root. Only the piece layer and leaf layer can be requested.
+    pub fn reply(
+        &self,
+        base: u32,
+        index: u32,
+        count: u32,
+        proof: u32,
+        mut leaf: impl FnMut(u32) -> Option<Hash>,
+    ) -> Option<Vec<Hash>> {
+        if !(2..=512).contains(&count)
+            || !count.is_power_of_two()
+            || !index.is_multiple_of(count)
+            || (base != 0 && base != self.layer)
+        {
+            return None;
+        }
+        let height = self.layer + (self.nodes.len() as u32 - 1);
+        let levels = height.checked_sub(base)?;
+        let end = index.checked_add(count)?;
+        if proof >= levels || u64::from(end) > 1u64.checked_shl(levels)? {
+            return None;
+        }
+        let mut hashes = Vec::with_capacity((count + proof) as usize);
+        let mut budget = 2048usize;
+        let mut get = |level: u32, idx: u32| -> Option<Hash> {
+            if level >= self.layer {
+                return self
+                    .nodes
+                    .get((level - self.layer) as usize)?
+                    .get(idx as usize)
+                    .copied();
+            }
+            let len = 1usize.checked_shl(level)?;
+            budget = budget.checked_sub(len)?;
+            let mut leaves = Vec::with_capacity(len);
+            for i in idx as u64 * len as u64..(idx as u64 + 1) * len as u64 {
+                leaves.push(if i >= self.length.div_ceil(BLOCK_SIZE as u64) {
+                    [0; 32]
+                } else {
+                    leaf(u32::try_from(i).ok()?)?
+                });
+            }
+            Some(root(leaves, len, [0; 32]))
+        };
+        for i in index..end {
+            hashes.push(get(base, i)?);
+        }
+        for layer in count.ilog2()..=proof {
+            hashes.push(get(base + layer, (index >> layer) ^ 1)?);
+        }
+        Some(hashes)
+    }
+}
+
+impl TorrentMetaV2Info {
+    /// The authenticated info dictionary is available before its piece layers
+    /// when resolving a magnet. Sizes are in hashes, excluding balancing nodes.
+    pub fn required_layers(&self) -> Result<std::collections::BTreeMap<Hash, u32>> {
+        if self.meta_version != Some(2) {
+            return Err(Error::V2InvalidTorrent);
+        }
+        if self.piece_length < BLOCK_SIZE || !self.piece_length.is_power_of_two() {
+            return Err(Error::V2InvalidPieceLength(self.piece_length));
+        }
+        let mut files = vec![];
+        walk(
+            self.file_tree.as_ref().ok_or(Error::V2MissingFileTree)?,
+            &mut vec![],
+            &mut files,
+        )?;
+        let mut layers = std::collections::BTreeMap::new();
+        for file in files {
+            if file.length > u64::from(self.piece_length) {
+                let hashes = u32::try_from(file.length.div_ceil(u64::from(self.piece_length)))
+                    .map_err(|_| Error::V2InvalidTorrent)?;
+                layers.insert(
+                    file.root.ok_or(Error::V2SmallFileMissingPiecesRoot)?,
+                    hashes,
+                );
+            }
+        }
+        Ok(layers)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +563,39 @@ mod tests {
         (torrent, data)
     }
 
+    #[test]
+    fn v2_cached_piece_layer_and_leaf_proofs_match_verified_root() {
+        let (torrent, data) = layered();
+        let v2: TorrentMetaV2 = bencode::from_bytes(&torrent).unwrap();
+        let specs = v2.info.data.required_layers().unwrap();
+        let (_, layout) = v2.validate().unwrap();
+        let (root, tree) = layout.trees.iter().next().unwrap();
+        assert_eq!(specs[root], 3);
+        let layer = tree
+            .reply(1, 0, 4, 0, |_| panic!("unnecessary read"))
+            .unwrap();
+        assert_eq!(
+            hash(&[hash(&layer[..2].concat()), hash(&layer[2..].concat())].concat()),
+            *root
+        );
+        let leaves: Vec<_> = data.chunks(16384).map(hash).collect();
+        let proof = tree
+            .reply(0, 0, 2, 2, |block| leaves.get(block as usize).copied())
+            .unwrap();
+        assert_eq!(proof.len(), 4);
+        assert_eq!(
+            hash(
+                &[
+                    hash(&[hash(&proof[..2].concat()), proof[2]].concat()),
+                    proof[3]
+                ]
+                .concat()
+            ),
+            *root
+        );
+        assert!(tree.reply(0, 0, 2, 2, |_| None).is_none());
+        assert!(tree.reply(1, 4, 2, 0, |_| None).is_none());
+    }
     #[test]
     fn v2_piece_layers_multiple_levels_and_short_last_block() {
         let (torrent, data) = layered();

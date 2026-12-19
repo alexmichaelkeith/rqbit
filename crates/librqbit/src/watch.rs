@@ -104,7 +104,7 @@ fn watch_thread(
             .read_to_end(&mut buf)
             .context("error reading")?;
         let buf = bytes::Bytes::from(buf);
-        crate::session::torrent_from_bytes(buf.clone()).context("invalid .torrent file")?;
+        crate::TorrentMetadata::parse(buf.clone()).context("invalid .torrent file")?;
         Ok(AddTorrent::from_bytes(buf))
     }
 

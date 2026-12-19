@@ -18,6 +18,7 @@ pub enum ReadMetainfoResult<Rx> {
     Found {
         info: TorrentMetaV1Info<ByteBufOwned>,
         info_bytes: ByteBufOwned,
+        v2: Option<peer_info_reader::V2Data>,
         rx: Rx,
         seen: HashSet<SocketAddr>,
     },
@@ -27,9 +28,11 @@ pub enum ReadMetainfoResult<Rx> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
     info_hash: Id20,
+    expected_v2: Option<librqbit_core::Id32>,
     initial_addrs: Vec<SocketAddr>,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
@@ -51,6 +54,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 addr,
                 peer_id,
                 info_hash,
+                expected_v2,
                 peer_connection_options,
                 // This shouldn't be called anyway as we aren't reading/writing to disk, so it's
                 // ok not to use a shared one.
@@ -83,7 +87,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         tokio::select! {
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
-                    Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
+                    Some(Ok((info, info_bytes,v2))) => return ReadMetainfoResult::Found { info, info_bytes,v2, seen, rx: addrs },
                     Some(Err(e)) => {
                         debug!("{:#}", e);
                     },
@@ -141,6 +145,7 @@ mod tests {
         match read_metainfo_from_peer_receiver(
             peer_id,
             info_hash,
+            None,
             Vec::new(),
             peer_rx,
             None,

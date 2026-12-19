@@ -127,6 +127,7 @@ pub use librqbit_core::lengths::{Lengths, ValidPieceIndex};
 pub use librqbit_core::magnet::*;
 pub use librqbit_core::peer_id::*;
 pub use librqbit_core::torrent_metainfo::*;
+pub use librqbit_core::{Id32, v2};
 
 #[cfg(test)]
 mod tests;

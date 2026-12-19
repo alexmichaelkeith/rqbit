@@ -43,7 +43,7 @@ use crate::{
 use anyhow::{Context, bail};
 use arc_swap::ArcSwapOption;
 use bencode::bencode_serialize_to_writer;
-use buffers::{ByteBuf, ByteBufOwned};
+use buffers::ByteBufOwned;
 use bytes::Bytes;
 use clone_to_owned::CloneToOwned;
 use dht::{Dht, DhtBuilder, DhtConfig, DhtPersistenceConfig, Id20, PersistentDht, dht_listen_addr};
@@ -77,17 +77,30 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
 
-pub(crate) struct ParsedTorrentFile {
+struct ParsedTorrentFile {
     meta: TorrentMetaV1Owned,
     v2: Option<Arc<librqbit_core::v2::V2Layout>>,
     torrent_bytes: Bytes,
 }
 
-pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
-    trace!(
-        "all fields in torrent: {:#?}",
-        bencode::dyn_from_bytes::<ByteBuf>(&bytes)
-    );
+impl ParsedTorrentFile {
+    fn into_metadata(self) -> anyhow::Result<TorrentMetadata> {
+        let mut info = self.meta.info.data.validate()?;
+        info.v2 = self.v2;
+        TorrentMetadata::new(info, self.torrent_bytes, self.meta.info.raw_bytes.0)
+    }
+}
+
+impl TorrentMetadata {
+    /// Validate a .torrent and return its primary peer-wire identifier
+    /// and metadata, without opening files or contacting the swarm.
+    pub fn parse(bytes: impl Into<Bytes>) -> anyhow::Result<(Id20, Self)> {
+        let torrent = torrent_from_bytes(bytes.into())?;
+        Ok((torrent.meta.info_hash, torrent.into_metadata()?))
+    }
+}
+
+fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
     // Avoid building a second object tree for legacy torrents.
     if bytes.windows(15).any(|s| s == b"12:meta version")
         || bytes.windows(11).any(|s| s == b"9:file tree")
@@ -137,21 +150,24 @@ pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFi
 pub struct SessionDatabase {
     torrents: HashMap<TorrentId, ManagedTorrentHandle>,
     mse_keys: HashMap<[u8; 20], Id20>,
+    by_hash: HashMap<Id20, TorrentId>,
 }
 
 impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
-        self.mse_keys.insert(
-            crate::mse::lookup_key(torrent.info_hash()),
-            torrent.info_hash(),
-        );
+        for hash in torrent.swarm_hashes() {
+            self.mse_keys.insert(crate::mse::lookup_key(hash), hash);
+            self.by_hash.insert(hash, id);
+        }
         self.torrents.insert(id, torrent);
     }
 
     fn remove_torrent(&mut self, id: TorrentId) -> Option<ManagedTorrentHandle> {
         let handle = self.torrents.remove(&id)?;
-        self.mse_keys
-            .remove(&crate::mse::lookup_key(handle.info_hash()));
+        for hash in handle.swarm_hashes() {
+            self.mse_keys.remove(&crate::mse::lookup_key(hash));
+            self.by_hash.remove(&hash);
+        }
         Some(handle)
     }
 }
@@ -632,13 +648,23 @@ impl Default for SessionOptions {
     }
 }
 
+#[cfg(test)]
 fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
+    torrent_with_layers(info_bytes, trackers, None)
+}
+fn torrent_with_layers(
+    info_bytes: &[u8],
+    trackers: &[url::Url],
+    layers: Option<&std::collections::BTreeMap<ByteBufOwned, ByteBufOwned>>,
+) -> anyhow::Result<Bytes> {
     #[derive(Serialize)]
     struct Tmp<'a> {
         announce: &'a str,
         #[serde(rename = "announce-list")]
         announce_list: &'a [&'a [url::Url]],
         info: bencode::raw_value::RawValue<&'a [u8]>,
+        #[serde(rename = "piece layers", skip_serializing_if = "Option::is_none")]
+        layers: Option<&'a std::collections::BTreeMap<ByteBufOwned, ByteBufOwned>>,
     }
 
     let mut w = Vec::new();
@@ -646,6 +672,7 @@ fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> any
         info: bencode::raw_value::RawValue(info_bytes),
         announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
         announce_list: &[trackers],
+        layers,
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
@@ -662,6 +689,7 @@ pub(crate) struct CheckedIncomingConnection {
 
 struct InternalAddResult {
     info_hash: Id20,
+    expected_v2: Option<librqbit_core::Id32>,
     metadata: Option<TorrentMetadata>,
     tiers: Vec<Vec<url::Url>>,
     name: Option<String>,
@@ -1028,10 +1056,11 @@ impl Session {
                             match st {
                                 Some(st) => {
                                     let (id, st) = st?;
-                                    let span = add_torrent_span(st.info_hash());
+                                    let expected = *st.info_hash();
+                                    let span = add_torrent_span(&expected);
                                     let (add_torrent, mut opts) = st.into_add_torrent()?;
                                     opts.preferred_id = Some(id);
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
+                                    let fut = session.add_torrent_with_hash(add_torrent, Some(opts),Some(expected));
                                     let fut = fut.instrument(span);
                                     futs.push(fut);
                                 },
@@ -1120,15 +1149,10 @@ impl Session {
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
-        let (id, torrent) = self
-            .db
-            .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
+        let torrent = self
+            .get(h.info_hash.into())
             .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
-
+        let id = torrent.id();
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
             .await
@@ -1296,6 +1320,15 @@ impl Session {
         add: AddTorrent<'a>,
         opts: Option<AddTorrentOptions>,
     ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
+        self.add_torrent_with_hash(add, opts, None)
+    }
+
+    fn add_torrent_with_hash<'a>(
+        self: &'a Arc<Self>,
+        add: AddTorrent<'a>,
+        opts: Option<AddTorrentOptions>,
+        restored_hash: Option<Id20>,
+    ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
         async move {
             let mut opts = opts.unwrap_or_default();
             let add_res = match add {
@@ -1304,9 +1337,11 @@ impl Session {
                 {
                     let magnet = Magnet::parse(&magnet)
                         .context("provided path is not a valid magnet URL")?;
+                    let expected_v2 = magnet.as_id32();
                     let info_hash = magnet
                         .as_id20()
-                        .context("magnet link didn't contain a BTv1 infohash")?;
+                        .or_else(|| expected_v2.map(|h| h.truncate_for_dht()))
+                        .context("missing magnet info hash")?;
                     if let Some(so) = magnet.get_select_only() {
                         // Only overwrite opts.only_files if user didn't specify
                         if opts.only_files.is_none() {
@@ -1316,6 +1351,7 @@ impl Session {
 
                     InternalAddResult {
                         info_hash,
+                        expected_v2,
                         tiers: magnet
                             .trackers
                             .into_iter()
@@ -1370,16 +1406,22 @@ impl Session {
                     }
 
                     InternalAddResult {
-                        info_hash: torrent.meta.info_hash,
-                        metadata: Some(TorrentMetadata::new(
+                        info_hash: match restored_hash {
+                            Some(hash)
+                                if hash == torrent.meta.info_hash
+                                    || torrent.v2.as_ref().is_some_and(|v| {
+                                        v.info_hash.truncate_for_dht() == hash
+                                    }) =>
                             {
-                                let mut info = torrent.meta.info.data.validate()?;
-                                info.v2 = torrent.v2;
-                                info
-                            },
-                            torrent.torrent_bytes,
-                            torrent.meta.info.raw_bytes.0,
-                        )?),
+                                hash
+                            }
+                            Some(_) => {
+                                anyhow::bail!("stored metainfo no longer matches the saved torrent")
+                            }
+                            None => torrent.meta.info_hash,
+                        },
+                        expected_v2: None,
+                        metadata: Some(torrent.into_metadata()?),
                         tiers,
                         name: None,
                     }
@@ -1442,6 +1484,7 @@ impl Session {
     ) -> anyhow::Result<AddTorrentResponse> {
         let InternalAddResult {
             info_hash,
+            expected_v2,
             metadata,
             tiers,
             name,
@@ -1468,7 +1511,7 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                 let resolved = self
-                    .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                    .resolve_magnet(info_hash, expected_v2, peer_rx, &trackers, opts.peer_opts)
                     .await?;
                 // Never retain discovery streams or untrusted peers after learning private=1.
                 if !resolved.metadata.info.info().private {
@@ -1478,6 +1521,16 @@ impl Session {
             }
         };
         let private = metadata.info.info().private;
+        let alternate_hash = metadata.info.v2.as_ref().filter(|v| v.hybrid).map(|v| {
+            let v2 = v.info_hash.truncate_for_dht();
+            if v2 != info_hash {
+                return v2;
+            }
+            use sha1w::{ISha1, Sha1};
+            let mut legacy = Sha1::new();
+            legacy.update(&metadata.info_bytes);
+            Id20::new(legacy.finish())
+        });
         if private {
             opts.initial_peers = None;
         } else if !opts.list_only {
@@ -1537,14 +1590,17 @@ impl Session {
 
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
-                    Some((*eid, t.clone()))
-                } else {
-                    None
-                }
-            }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            // Both identities of a validated hybrid share files, transfer
+            // accounting, one tracker monitor, and the same admission cap.
+            if let Some(existing) = std::iter::once(info_hash)
+                .chain(alternate_hash)
+                .find_map(|hash| g.by_hash.get(&hash).copied())
+                .or_else(|| g.torrents.contains_key(&id).then_some(id))
+            {
+                return Ok(AddTorrentResponse::AlreadyManaged(
+                    existing,
+                    g.torrents[&existing].clone(),
+                ));
             }
 
             let span = debug_span!(parent: self.rs(), "torrent", id);
@@ -1554,6 +1610,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
+                alternate_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
                 verified_resume: Default::default(),
@@ -1635,13 +1692,10 @@ impl Session {
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
         match id {
             TorrentIdOrHash::Id(id) => self.db.read().torrents.get(&id).cloned(),
-            TorrentIdOrHash::Hash(id) => self.db.read().torrents.iter().find_map(|(_, v)| {
-                if v.info_hash() == id {
-                    Some(v.clone())
-                } else {
-                    None
-                }
-            }),
+            TorrentIdOrHash::Hash(hash) => {
+                let db = self.db.read();
+                db.torrents.get(db.by_hash.get(&hash)?).cloned()
+            }
         }
     }
 
@@ -1651,15 +1705,9 @@ impl Session {
             TorrentIdOrHash::Hash(h) => self
                 .db
                 .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
+                .by_hash
+                .get(&h)
+                .copied()
                 .context("no such torrent in db")?,
         };
         let removed = self
@@ -1896,6 +1944,7 @@ impl Session {
     async fn resolve_magnet(
         self: &Arc<Self>,
         info_hash: Id20,
+        expected_v2: Option<librqbit_core::Id32>,
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
@@ -1903,6 +1952,7 @@ impl Session {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
+            expected_v2,
             Default::default(),
             peer_rx,
             Some(self.merge_peer_opts(peer_opts)),
@@ -1914,17 +1964,24 @@ impl Session {
             ReadMetainfoResult::Found {
                 info,
                 info_bytes,
+                v2,
                 rx,
                 seen,
             } => {
                 // Discard pre-metadata discovery before starting any managed sources.
                 drop(rx);
                 trace!(?info, "received result from DHT");
-                let info = info.validate()?;
+                let mut info = info.validate()?;
+                let layers = if let Some((layout, layers)) = v2 {
+                    info.v2 = Some(Arc::new(layout));
+                    Some(layers)
+                } else {
+                    None
+                };
                 Ok(ResolveMagnetResult {
                     metadata: TorrentMetadata::new(
                         info,
-                        torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
+                        torrent_with_layers(info_bytes.as_ref(), trackers, layers.as_ref())?,
                         info_bytes.0,
                     )?,
                     seen_peers: {

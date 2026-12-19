@@ -4,6 +4,7 @@
 
 mod double_buf;
 pub mod extended;
+pub mod hashes;
 
 use std::hint::unreachable_unchecked;
 
@@ -26,7 +27,8 @@ const PIECE_MESSAGE_PREAMBLE_LEN: usize = PREAMBLE_LEN + INTEGER_LEN * 2;
 pub const PIECE_MESSAGE_DEFAULT_LEN: usize = PIECE_MESSAGE_PREAMBLE_LEN + CHUNK_SIZE as usize;
 
 // extended message ut_metadata request is the largest known message.
-const MAX_MSG_LEN_LEN_JUST_IN_CASE_EXTRA: usize = 64;
+// A maximum hash response may also carry 32 Merkle proof nodes.
+const MAX_MSG_LEN_LEN_JUST_IN_CASE_EXTRA: usize = 64 + 32 * 32;
 pub const MAX_MSG_LEN: usize = PREAMBLE_LEN
     + 1
     + b"d8:msg_typei1e5:piecei42e10:total_sizei16384ee".len()
@@ -85,6 +87,8 @@ impl core::fmt::Debug for MsgIdDebug {
 
 #[derive(thiserror::Error, Debug)]
 pub enum MessageDeserializeError {
+    #[error("invalid BEP 52 hash message")]
+    InvalidHashes,
     #[error("not enough data (msgid={1:?}): expected at least {0} more bytes")]
     NotEnoughData(usize, Option<MsgIdDebug>),
     #[error("need a contiguous input to deserialize")]
@@ -218,6 +222,7 @@ impl<'a> Piece<ByteBuf<'a>> {
 
 #[derive(Debug)]
 pub enum Message<'a> {
+    Hashes(hashes::HashMessage),
     Request(Request),
     Cancel(Request),
     Bitfield(ByteBuf<'a>),
@@ -233,6 +238,8 @@ pub enum Message<'a> {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SerializeError {
+    #[error("hash count does not match BEP 52 request")]
+    InvalidHashes,
     #[error("not enough space in buffer")]
     NoSpaceInBuffer,
     #[error(transparent)]
@@ -322,6 +329,12 @@ impl Message<'_> {
                 write_preamble!(INTEGER_LEN as u32, MSGID_HAVE);
                 out[5..9].copy_from_slice(&v.to_be_bytes());
                 Ok(9)
+            }
+            Message::Hashes(h) => {
+                check_len!(PREAMBLE_LEN + 48);
+                let (kind, len) = h.encode(&mut out[PREAMBLE_LEN..])?;
+                write_preamble!(len as u32, kind);
+                Ok(PREAMBLE_LEN + len)
             }
             Message::Extended(e) => {
                 check_len!(PREAMBLE_LEN + 2);
@@ -455,6 +468,13 @@ impl Message<'_> {
                     total_len,
                 ))
             }
+            21..=23 => Ok((
+                Message::Hashes(hashes::HashMessage::decode(
+                    msg_id,
+                    buf.with_max_len(msg_len),
+                )?),
+                PREAMBLE_LEN + msg_len,
+            )),
             MSGID_EXTENDED => Ok((
                 Message::Extended(ExtendedMessage::deserialize(buf.with_max_len(msg_len))?),
                 PREAMBLE_LEN + msg_len,

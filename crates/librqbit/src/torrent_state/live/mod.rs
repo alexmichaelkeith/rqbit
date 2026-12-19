@@ -40,6 +40,7 @@
 // > same order (peers one first, then the global one).
 
 mod choker;
+mod hash_serve;
 pub mod peer;
 pub mod peers;
 pub mod stats;
@@ -505,7 +506,7 @@ impl TorrentStateLive {
         };
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
-            self.shared.info_hash,
+            checked_peer.handshake.info_hash,
             self.shared.peer_id,
             &handler,
             Some(options),
@@ -1119,6 +1120,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         }
 
         match message {
+            Message::Hashes(peer_binary_protocol::hashes::HashMessage::Request(r)) => {
+                self.handle_hash_request(r).await?
+            }
+            Message::Hashes(_) => anyhow::bail!("unsolicited hash response"),
             Message::Request(request) => {
                 self.on_download_request(request)
                     .context("on_download_request")?;
@@ -1578,7 +1583,7 @@ impl PeerHandler {
             }
         };
 
-        let chunk_info = match self.state.metadata.received_chunk(
+        let chunk_info = match self.state.metadata.requested_chunk(
             piece_index,
             request.begin,
             request.length,
