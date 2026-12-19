@@ -109,7 +109,6 @@ async-backtrace = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 walkdir.workspace = true
 arc-swap.workspace = true
-intervaltree.workspace = true
 async-compression = { workspace = true, features = ["tokio", "gzip"] }
 librqbit-utp = { workspace = true, features = ["export-metrics"] }
 axum-extra = { workspace = true, features = ["query"] }
