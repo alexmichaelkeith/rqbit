@@ -33,8 +33,10 @@ impl PeerHandler {
                     return None;
                 }
                 let offset = (block % file.piece_blocks) * CHUNK_SIZE;
-                let len = (file.length - u64::from(block) * u64::from(CHUNK_SIZE))
-                    .min(u64::from(CHUNK_SIZE)) as u32;
+                let remaining = file
+                    .length
+                    .checked_sub(u64::from(block) * u64::from(CHUNK_SIZE))?;
+                let len = usize::try_from(remaining.min(u64::from(CHUNK_SIZE))).ok()?;
                 let size = state
                     .metadata
                     .wire_length(piece)
@@ -47,7 +49,7 @@ impl PeerHandler {
                     .read_chunk(self.addr, &chunk, &mut buffer)
                     .ok()?;
                 let mut hash = Sha256::new();
-                hash.update(buffer.get(..len as usize)?);
+                hash.update(buffer.get(..len)?);
                 Some(hash.finish())
             },
         )
@@ -64,7 +66,7 @@ impl PeerHandler {
             None
         };
         let msg = if let Some(hashes) = reply {
-            let mut remaining = hashes.len() as u32 * 32;
+            let mut remaining = u32::try_from(std::mem::size_of_val(hashes.as_slice()))?;
             while remaining != 0 {
                 let batch = NonZeroU32::new(remaining.min(CHUNK_SIZE)).unwrap();
                 self.state

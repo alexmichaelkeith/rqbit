@@ -46,7 +46,7 @@ impl Candidate {
         self.sampled = now;
         self.received = received;
         self.sent = sent;
-        (u128::from(delta) * 1000 / elapsed).min(u128::from(u64::MAX)) as u64
+        u64::try_from(u128::from(delta) * 1000 / elapsed).unwrap_or(u64::MAX)
     }
 
     fn signal(&mut self, unchoke: bool) {
@@ -173,7 +173,7 @@ impl Choker {
             .iter_mut()
             .map(|(&addr, candidate)| {
                 let regular = self.slots.contains(&addr)
-                    && !self.optimistic.is_some_and(|(peer, _)| peer == addr);
+                    && self.optimistic.is_none_or(|(peer, _)| peer != addr);
                 (
                     std::cmp::Reverse(candidate.sample(now, seeding)),
                     !regular,

@@ -85,8 +85,8 @@ impl HashMessage {
             proof_layers: buf.read_u32_be().unwrap(),
         };
         match kind {
-            21 if buf.len() == 0 => Ok(Self::Request(r)),
-            23 if buf.len() == 0 => Ok(Self::Reject(r)),
+            21 if buf.is_empty() => Ok(Self::Request(r)),
+            23 if buf.is_empty() => Ok(Self::Reject(r)),
             22 if r.expected_hashes().is_some_and(|n| buf.len() == n * 32) => {
                 let hashes = (0..buf.len() / 32).map(|_| read_hash(&mut buf)).collect();
                 Ok(Self::Hashes(r, hashes))

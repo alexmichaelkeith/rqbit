@@ -36,7 +36,7 @@ impl LayerReader {
 
     pub(super) fn next(&self) -> Option<HashRequest> {
         let (&root, &count) = self.pending.first_key_value()?;
-        let index = (self.partial.len() / 32) as u32;
+        let index = u32::try_from(self.partial.len() / 32).ok()?;
         Some(HashRequest {
             root,
             base_layer: (self.info.data.piece_length / librqbit_core::constants::CHUNK_SIZE)

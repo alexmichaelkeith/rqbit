@@ -278,10 +278,7 @@ impl TrackerComms {
         udp_client: UdpTrackerClient,
         resolver: Option<Arc<dyn HostResolver>>,
     ) -> Option<BoxStream<'static, SocketAddr>> {
-        let trackers = trackers
-            .into_iter()
-            .filter(|t| supported(t))
-            .collect::<Vec<_>>();
+        let trackers = trackers.into_iter().filter(supported).collect::<Vec<_>>();
         if trackers.is_empty() {
             return None;
         }

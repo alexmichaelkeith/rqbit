@@ -120,7 +120,7 @@ async fn read_range(
         response.content_length().is_none_or(|n| n == length),
         "inconsistent mirror length"
     );
-    let limit = buf.len() + length as usize;
+    let limit = buf.len() + usize::try_from(length)?;
     while let Some(chunk) = response
         .chunk()
         .await
@@ -164,7 +164,7 @@ async fn block(
             continue;
         }
         if file.attrs.padding {
-            buf.resize(buf.len() + len as usize, 0);
+            buf.resize(buf.len() + usize::try_from(len)?, 0);
         } else {
             let url = file_url(base, &name, multi, file).context("invalid web seed path")?;
             read_range(client, url, offset, len, file.len, &mut buf).await?;

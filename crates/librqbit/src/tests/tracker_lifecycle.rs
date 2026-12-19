@@ -1248,7 +1248,7 @@ async fn holepunch_wire_negotiates_per_peer_ids_and_excludes_private_torrents() 
             format!("d1:md12:ut_holepunchi{id}eee").as_bytes(),
         ]
         .concat();
-        peer.write_u32(extension.len() as u32).await?;
+        peer.write_u32(u32::try_from(extension.len())?).await?;
         peer.write_all(&extension).await?;
         // The unchoke is also a barrier after processing the extension handshake.
         peer.write_all(&[0, 0, 0, 1, 2]).await?;
@@ -1300,7 +1300,7 @@ async fn holepunch_wire_negotiates_per_peer_ids_and_excludes_private_torrents() 
         let mut a = connect(addr, t.info_hash(), 7, private).await?;
         let mut b = connect(addr, t.info_hash(), 9, private).await?;
         let request = message(2, 0, b.local_addr()?);
-        a.write_u32(request.len() as u32).await?;
+        a.write_u32(u32::try_from(request.len())?).await?;
         a.write_all(&request).await?;
         if private {
             assert!(
@@ -1804,7 +1804,7 @@ async fn v2_hybrid_upgrades_only_with_consent_and_matching_identity() -> anyhow:
             .enumerate()
     {
         let mut socket = TcpStream::connect(session.listen_addr().unwrap()).await?;
-        let mut handshake = Handshake::new(request, Id20::new([idx as u8 + 11; 20]));
+        let mut handshake = Handshake::new(request, Id20::new([u8::try_from(idx)? + 11; 20]));
         if offer {
             handshake.offer_v2_upgrade();
         }

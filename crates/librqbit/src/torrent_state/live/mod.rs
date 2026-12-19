@@ -1448,7 +1448,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
-        handshake.reqq = Some(choker::MAX_REQUESTS as u32);
+        handshake.reqq = Some(u32::try_from(choker::MAX_REQUESTS)?);
         if self.state.is_finished_and_no_active_streams() {
             handshake.upload_only = Some(1);
         }

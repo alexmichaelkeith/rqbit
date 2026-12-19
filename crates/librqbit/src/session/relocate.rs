@@ -108,11 +108,7 @@ pub(crate) fn validate_relative(path: &Path) -> Result<()> {
 
 pub(crate) fn validate_renames(metadata: &TorrentMetadata, names: &Renames) -> Result<()> {
     for (&id, path) in names {
-        if !metadata
-            .file_infos
-            .get(id)
-            .is_some_and(|f| !f.attrs.padding)
-        {
+        if metadata.file_infos.get(id).is_none_or(|f| f.attrs.padding) {
             return Err(StorageEditError::InvalidFile);
         }
         validate_relative(path)?;

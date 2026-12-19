@@ -41,7 +41,8 @@ impl Rarity {
             by_count.resize_with(count + 1, Vec::new);
         }
         let bucket = &mut by_count[count];
-        self.position[piece.get_usize()] = bucket.len() as u32;
+        self.position[piece.get_usize()] =
+            u32::try_from(bucket.len()).expect("piece indices are bounded by u32");
         bucket.push(piece);
     }
 
