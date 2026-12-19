@@ -41,6 +41,7 @@
 
 mod choker;
 mod hash_serve;
+mod holepunch;
 pub mod peer;
 pub mod peers;
 pub mod stats;
@@ -575,7 +576,7 @@ impl TorrentStateLive {
             read_write_timeout: state.shared.options.peer_read_write_timeout,
             ..Default::default()
         };
-        let peer_connection = PeerConnection::new(
+        let mut peer_connection = PeerConnection::new(
             addr,
             state.shared.info_hash,
             state.shared.peer_id,
@@ -584,6 +585,10 @@ impl TorrentStateLive {
             state.shared.spawner.clone(),
             state.shared.connector.clone(),
         );
+        peer_connection.utp_only = state
+            .peers
+            .with_peer_mut(addr, "punch once", |p| std::mem::take(&mut p.punch_next))
+            .unwrap_or_default();
         let requester = aframe!(
             handler
                 .task_peer_chunk_requester()
@@ -614,6 +619,7 @@ impl TorrentStateLive {
             Err(e) => {
                 debug!("error managing peer: {:#}", e);
                 handler.on_peer_died(Some(e))?;
+                state.try_rendezvous(addr);
             }
         }
         drop(permit);
@@ -1040,9 +1046,17 @@ impl TorrentStateLive {
 
             if !connected.is_empty() || !dropped.is_empty() {
                 let pex_msg = extended::ut_pex::UtPex::from_addrs(
-                    connected.iter().copied(),
-                    dropped.iter().copied(),
-                );
+                    connected.iter().filter(|addr| filter(addr)).copied(),
+                    dropped.iter().filter(|addr| filter(addr)).copied(),
+                )
+                .with_flags(|addr| {
+                    self.peers
+                        .with_live(addr, |peer| {
+                            (if peer.holepunch { 0x08 } else { 0 })
+                                | (if peer.seeder { 0x02 } else { 0 })
+                        })
+                        .unwrap_or_default()
+                });
                 if tx.send(WriterRequest::UtPex(pex_msg)).is_err() {
                     return Ok(()); // Peer disconnected
                 }
@@ -1163,6 +1177,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                         })?;
                 }
             }
+            Message::Extended(ExtendedMessage::Holepunch(msg)) => self.handle_holepunch(msg),
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
                 if self.state.metadata.info.info().private {
                     warn!(
@@ -1251,6 +1266,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
+        if let Some(id) = hs.m.ut_holepunch {
+            self.state
+                .peers
+                .with_live_mut(self.addr, "holepunch negotiation", |live| {
+                    live.holepunch = id > 0
+                });
+        }
         if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
             spawn_with_cancel(
                 debug_span!(
@@ -1314,6 +1336,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             handshake.m.ut_pex = None;
             handshake.m.ut_metadata = None;
             return Ok(());
+        }
+        if self.state.can_punch() {
+            handshake.m.ut_holepunch = Some(extended::ut_holepunch::EXTENSION_ID);
         }
         let info_bytes = &self.state.metadata.info_bytes;
         if !info_bytes.is_empty()
@@ -2177,22 +2202,29 @@ impl PeerHandler {
     }
 
     fn on_pex_message(&self, msg: UtPex<ByteBuf<'_>>) {
-        msg.dropped_peers()
-            .chain(msg.added_peers())
-            .for_each(|peer| {
-                self.state
-                    .add_peer_if_not_seen(peer.addr)
-                    .map_err(|error| {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            ?peer,
-                            "failed to add peer: {error:#}"
-                        );
-                        error
-                    })
-                    .ok();
-            });
+        msg.added_peers().for_each(|peer| {
+            self.state
+                .add_peer_if_not_seen(peer.addr)
+                .inspect(|_| {
+                    if peer.flags & 0x08 != 0 && self.state.can_punch() {
+                        self.state
+                            .peers
+                            .with_peer_mut(peer.addr, "remember relay", |p| {
+                                p.holepunch_relay = Some(self.addr)
+                            });
+                    }
+                })
+                .map_err(|error| {
+                    warn!(
+                        id = self.state.shared.id,
+                        info_hash = ?self.state.shared.info_hash,
+                        ?peer,
+                        "failed to add peer: {error:#}"
+                    );
+                    error
+                })
+                .ok();
+        });
     }
 
     fn is_choked(&self) -> bool {

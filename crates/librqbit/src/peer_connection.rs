@@ -90,6 +90,7 @@ pub struct PeerConnectionOptions {
 
 pub(crate) struct PeerConnection<H> {
     handler: H,
+    pub(crate) utp_only: bool,
     addr: SocketAddr,
     info_hash: Id20,
     peer_id: Id20,
@@ -141,6 +142,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
     ) -> Self {
         PeerConnection {
             handler,
+            utp_only: false,
             addr,
             info_hash,
             peer_id,
@@ -231,7 +233,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             with_timeout(
                 "connecting",
                 connect_timeout,
-                self.connector.connect(self.addr),
+                self.connector.connect(self.addr, self.utp_only),
             )
         };
         let (kind, read, write) = connect().await?;

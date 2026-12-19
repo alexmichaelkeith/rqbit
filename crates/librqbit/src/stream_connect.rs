@@ -212,10 +212,19 @@ impl StreamConnector {
         &self.stats
     }
 
+    pub(crate) fn supports_holepunch(&self) -> bool {
+        self.proxy_config.is_none() && self.utp_socket.is_some()
+    }
+
     pub async fn connect(
         &self,
         addr: SocketAddr,
+        utp_only: bool,
     ) -> Result<(ConnectionKind, BoxAsyncReadVectored, BoxAsyncWrite)> {
+        if utp_only && !self.supports_holepunch() {
+            return Err(Error::ConnectDisabled);
+        }
+        let enable_tcp = self.enable_tcp && !utp_only;
         if addr.port() == 0 {
             return Err(Error::Anyhow(anyhow::anyhow!(
                 "invalid peer address (port 0): {}",
@@ -245,7 +254,7 @@ impl StreamConnector {
         // Try to connect over TCP first. If in 1 second we haven't connected, try uTP also (if configured).
         // Whoever connects first wins.
         let tcp_connect = async {
-            if !self.enable_tcp {
+            if !enable_tcp {
                 return Ok(None);
             }
             let conn = self.tcp_connect(addr).await?;
@@ -262,7 +271,7 @@ impl StreamConnector {
             };
 
             // Give TCP priority as it's more mature and simpler.
-            if self.enable_tcp {
+            if enable_tcp {
                 // wait until either 1 second has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},

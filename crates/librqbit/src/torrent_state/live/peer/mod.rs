@@ -30,6 +30,8 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    pub holepunch_relay: Option<SocketAddr>,
+    pub punch_next: bool,
 }
 
 impl Peer {
@@ -48,6 +50,8 @@ impl Peer {
             addr,
             state,
             stats: Default::default(),
+            holepunch_relay: None,
+            punch_next: false,
             outgoing_address: None,
         }
     }
@@ -57,6 +61,8 @@ impl Peer {
             addr,
             outgoing_address: Some(addr),
             stats: Default::default(),
+            holepunch_relay: None,
+            punch_next: false,
             state: Default::default(),
         }
     }
@@ -250,6 +256,8 @@ impl Peer {
 
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
+    pub holepunch: bool,
+    pub last_punch: Option<std::time::Instant>,
     #[allow(dead_code)]
     peer_id: Id20,
 
@@ -292,6 +300,8 @@ impl LivePeerState {
             peer_id,
             client_name: None,
             peer_interested: initial_interested,
+            holepunch: false,
+            last_punch: None,
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),

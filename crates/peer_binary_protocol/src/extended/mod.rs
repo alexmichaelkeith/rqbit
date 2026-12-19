@@ -19,6 +19,7 @@ use self::{handshake::ExtendedHandshake, ut_metadata::UtMetadata};
 use super::MessageDeserializeError;
 
 pub mod handshake;
+pub mod ut_holepunch;
 pub mod ut_metadata;
 pub mod ut_pex;
 
@@ -30,6 +31,8 @@ pub struct PeerExtendedMessageIds {
     pub ut_metadata: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_pex: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ut_holepunch: Option<u8>,
 }
 
 impl PeerExtendedMessageIds {
@@ -37,6 +40,7 @@ impl PeerExtendedMessageIds {
         Self {
             ut_metadata: Some(MY_EXTENDED_UT_METADATA),
             ut_pex: Some(MY_EXTENDED_UT_PEX),
+            ut_holepunch: None,
         }
     }
 }
@@ -46,6 +50,7 @@ pub enum ExtendedMessage<ByteBuf: ByteBufT> {
     Handshake(ExtendedHandshake<ByteBuf>),
     UtMetadata(UtMetadata<ByteBuf>),
     UtPex(UtPex<ByteBuf>),
+    Holepunch(ut_holepunch::Holepunch),
     Dyn(u8, BencodeValue<ByteBuf>),
 }
 
@@ -71,6 +76,14 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
                     .ok_or(SerializeError::NeedUtMetadata)?;
                 out.write_u8(emsg_id)?;
                 u.serialize(&mut out)?;
+            }
+            ExtendedMessage::Holepunch(m) => {
+                let id = peer_extended_msg_ids()
+                    .ut_holepunch
+                    .filter(|id| *id != 0)
+                    .ok_or(SerializeError::NeedHolepunch)?;
+                out.write_u8(id)?;
+                m.write(&mut out)?;
             }
             ExtendedMessage::UtPex(m) => {
                 let emsg_id = peer_extended_msg_ids()
@@ -107,6 +120,9 @@ impl<'a> ExtendedMessage<ByteBuf<'a>> {
             MY_EXTENDED_UT_METADATA => {
                 Ok(ExtendedMessage::UtMetadata(UtMetadata::deserialize(buf)?))
             }
+            ut_holepunch::EXTENSION_ID => Ok(ExtendedMessage::Holepunch(
+                ut_holepunch::Holepunch::read(buf)?,
+            )),
             MY_EXTENDED_UT_PEX => Ok(ExtendedMessage::UtPex(from_bytes_contig(&buf)?)),
             _ => Ok(ExtendedMessage::Dyn(emsg_id, from_bytes_contig(&buf)?)),
         }

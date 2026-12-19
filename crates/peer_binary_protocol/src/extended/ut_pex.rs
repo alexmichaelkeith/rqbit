@@ -126,6 +126,25 @@ impl<'a> UtPex<ByteBuf<'a>> {
 }
 
 impl UtPex<ByteBufOwned> {
+    pub fn with_flags(mut self, flags: impl Fn(SocketAddr) -> u8) -> Self {
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        for peer in self.as_borrowed().added_peers() {
+            let list = if peer.addr.is_ipv4() {
+                &mut v4
+            } else {
+                &mut v6
+            };
+            list.push(Flags(flags(peer.addr)));
+        }
+        if !v4.is_empty() {
+            self.added_f = Some(CompactListInBufferOwned::new_from_iter(v4.into_iter()));
+        }
+        if !v6.is_empty() {
+            self.added6_f = Some(CompactListInBufferOwned::new_from_iter(v6.into_iter()));
+        }
+        self
+    }
+
     pub fn from_addrs(
         addrs_live: impl Iterator<Item = SocketAddr> + Clone,
         addrs_closed: impl Iterator<Item = SocketAddr> + Clone,

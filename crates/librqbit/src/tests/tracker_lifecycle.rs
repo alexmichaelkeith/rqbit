@@ -1089,3 +1089,122 @@ async fn v2_hybrid_requires_both_content_hashes() -> anyhow::Result<()> {
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holepunch_wire_negotiates_per_peer_ids_and_excludes_private_torrents() -> anyhow::Result<()>
+{
+    use peer_binary_protocol::Handshake;
+    use std::net::SocketAddr;
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    super::test_util::setup_test_logging();
+    async fn frame(peer: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
+        timeout(Duration::from_secs(4), async {
+            let len = peer.read_u32().await? as usize;
+            ensure!(len <= 65536, "frame too long");
+            let mut b = vec![0; len];
+            peer.read_exact(&mut b).await?;
+            Ok(b)
+        })
+        .await?
+    }
+    async fn connect(
+        addr: SocketAddr,
+        hash: librqbit_core::Id20,
+        id: u8,
+        private: bool,
+    ) -> anyhow::Result<TcpStream> {
+        let mut peer = TcpStream::connect(addr).await?;
+        let mut buf = [0; 68];
+        assert_eq!(
+            Handshake::new(hash, librqbit_core::Id20::new([id; 20]))
+                .serialize_unchecked_len(&mut buf),
+            68
+        );
+        peer.write_all(&buf).await?;
+        timeout(Duration::from_secs(4), peer.read_exact(&mut buf)).await??;
+        let mut got_extension = false;
+        for _ in 0..2 {
+            let data = frame(&mut peer).await?;
+            if data.starts_with(&[20, 0]) {
+                got_extension = true;
+                let needle = b"12:ut_holepunchi2e";
+                assert_eq!(data.windows(needle.len()).any(|w| w == needle), !private);
+            } else {
+                ensure!(data[0] == 5, "expected bitfield");
+            }
+        }
+        assert!(got_extension);
+        let extension = [
+            &[20u8, 0][..],
+            format!("d1:md12:ut_holepunchi{id}eee").as_bytes(),
+        ]
+        .concat();
+        peer.write_u32(extension.len() as u32).await?;
+        peer.write_all(&extension).await?;
+        // The unchoke is also a barrier after processing the extension handshake.
+        peer.write_all(&[0, 0, 0, 1, 2]).await?;
+        assert_eq!(frame(&mut peer).await?, vec![1]);
+        Ok(peer)
+    }
+    fn message(id: u8, kind: u8, addr: SocketAddr) -> Vec<u8> {
+        [
+            &[20, id, kind, 0, 127, 0, 0, 1][..],
+            &addr.port().to_be_bytes(),
+            &[0, 0, 0, 0],
+        ]
+        .concat()
+    }
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("test"), b"abc")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let addr = session.listen_addr().unwrap();
+    for private in [false, true] {
+        let mut torrent = metainfo("http://127.0.0.1:1");
+        if !private {
+            let key = b"7:privatei1e";
+            let offset = torrent.windows(key.len()).position(|s| s == key).unwrap();
+            torrent.drain(offset..offset + key.len());
+        }
+        let t = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("seeder")?;
+        timeout(Duration::from_secs(5), t.wait_until_completed()).await??;
+        let mut a = connect(addr, t.info_hash(), 7, private).await?;
+        let mut b = connect(addr, t.info_hash(), 9, private).await?;
+        let request = message(2, 0, b.local_addr()?);
+        a.write_u32(request.len() as u32).await?;
+        a.write_all(&request).await?;
+        if private {
+            assert!(
+                timeout(Duration::from_millis(150), b.read_u8())
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(frame(&mut a).await?, message(7, 1, b.local_addr()?));
+            assert_eq!(frame(&mut b).await?, message(9, 1, a.local_addr()?));
+        }
+        session.delete(t.id().into(), false).await?;
+    }
+    session.stop().await;
+    Ok(())
+}

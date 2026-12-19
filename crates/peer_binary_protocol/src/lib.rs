@@ -87,6 +87,8 @@ impl core::fmt::Debug for MsgIdDebug {
 
 #[derive(thiserror::Error, Debug)]
 pub enum MessageDeserializeError {
+    #[error("invalid ut_holepunch payload")]
+    InvalidHolepunch,
     #[error("invalid BEP 52 hash message")]
     InvalidHashes,
     #[error("not enough data (msgid={1:?}): expected at least {0} more bytes")]
@@ -248,6 +250,8 @@ pub enum SerializeError {
     NeedUtMetadata,
     #[error("need peer's handshake to serialize ut_pex, or peer does't support ut_pex")]
     NeedPex,
+    #[error("ut_holepunch was not negotiated")]
+    NeedHolepunch,
 }
 
 impl From<std::io::Error> for SerializeError {
