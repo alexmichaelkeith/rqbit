@@ -28,6 +28,15 @@ impl StorageFactory for FilesystemStorageFactory {
         _metadata: &TorrentMetadata,
     ) -> anyhow::Result<FilesystemStorage> {
         Ok(FilesystemStorage {
+            #[cfg(unix)]
+            file_cache: if shared
+                .storage_factory
+                .is_type_id(std::any::TypeId::of::<FilesystemStorageFactory>())
+            {
+                shared.session.upgrade().and_then(|s| s.file_cache.clone())
+            } else {
+                None // mmap and custom storage retain their own handle semantics
+            },
             output_folder: shared.options.output_folder.path().to_owned(),
             renames: shared.renames.read().clone(),
             opened_files: Default::default(),
@@ -40,6 +49,8 @@ impl StorageFactory for FilesystemStorageFactory {
 }
 
 pub struct FilesystemStorage {
+    #[cfg(unix)]
+    pub(crate) file_cache: Option<std::sync::Arc<super::cache::FileCache>>,
     pub(crate) output_folder: PathBuf,
     pub(crate) renames: crate::session::relocate::Renames,
     pub(crate) opened_files: Vec<OpenedFile>,
@@ -54,6 +65,8 @@ impl FilesystemStorage {
                 .iter()
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
+            #[cfg(unix)]
+            file_cache: self.file_cache.clone(),
             output_folder: self.output_folder.clone(),
             renames: self.renames.clone(),
         })
@@ -126,6 +139,8 @@ impl TorrentStorage for FilesystemStorage {
                 .iter()
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
+            #[cfg(unix)]
+            file_cache: self.file_cache.clone(),
             output_folder: self.output_folder.clone(),
             renames: self.renames.clone(),
         }))
@@ -158,6 +173,8 @@ impl TorrentStorage for FilesystemStorage {
     ) -> anyhow::Result<Box<dyn TorrentStorage>> {
         let mut reopened = Self {
             opened_files: Default::default(),
+            #[cfg(unix)]
+            file_cache: self.file_cache.clone(),
             output_folder: self.output_folder.clone(),
             renames: self.renames.clone(),
         };
@@ -208,7 +225,12 @@ impl FilesystemStorage {
                     })?;
                 OpenOptions::new().read(true).write(true).open(&full_path)?
             };
-            files.push(OpenedFile::new(full_path.clone(), f));
+            files.push(OpenedFile::new(
+                full_path,
+                f,
+                #[cfg(unix)]
+                self.file_cache.as_ref(),
+            )?);
         }
 
         self.opened_files = files;

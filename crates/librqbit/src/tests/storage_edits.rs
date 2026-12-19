@@ -259,3 +259,93 @@ async fn incomplete_folder_conflict_keeps_verified_payload_for_manual_recovery()
     session.stop().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_cache_two_handles_serve_many_files_across_torrents_moves_and_resume()
+-> anyhow::Result<()> {
+    use crate::{CreateTorrentOptions, TorrentFormat};
+    use tokio::io::AsyncReadExt;
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let moved = tempfile::tempdir()?;
+    let open = || {
+        Session::new_with_opts(
+            root.path().into(),
+            SessionOptions {
+                max_open_files: std::num::NonZeroUsize::new(2),
+                disable_trackers: true,
+                fastresume: true,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let cache = session.file_cache.as_ref().unwrap().clone();
+    let mut handles = Vec::new();
+    for name in ["first", "second"] {
+        let path = root.path().join(name);
+        fs::create_dir(&path)?;
+        for i in 0..40 {
+            fs::write(path.join(format!("{i:02}")), format!("{name}-{i}"))?;
+        }
+        let (_, torrent) = session
+            .create_and_serve_torrent_with_format(
+                &path,
+                CreateTorrentOptions {
+                    piece_length: Some(16384),
+                    ..Default::default()
+                },
+                Some(TorrentFormat::Hybrid),
+            )
+            .await?;
+        timeout(Duration::from_secs(6), torrent.wait_until_initialized()).await??;
+        assert!(torrent.stats().finished);
+        assert_eq!(cache.len(), 2);
+        handles.push(torrent);
+    }
+    let check = |torrent: Arc<ManagedTorrent>, name: &'static str| async move {
+        for i in (0..40).rev() {
+            let mut stream = torrent.clone().stream(2 * i).await?;
+            let mut value = String::new();
+            stream.read_to_string(&mut value).await?;
+            assert_eq!(value, format!("{name}-{i}"));
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(
+        check(handles[0].clone(), "first"),
+        check(handles[1].clone(), "second")
+    )?;
+    assert_eq!(cache.len(), 2);
+    let torrent = &handles[0];
+    session
+        .rename_file(torrent, 0, "renamed/file".into())
+        .await?;
+    session
+        .move_storage(torrent, moved.path().to_owned())
+        .await?;
+    // Disposing the old storage also releases any cached source handle.
+    assert!((1..=2).contains(&cache.len()));
+    check(torrent.clone(), "first").await?;
+    assert_eq!(cache.len(), 2);
+    assert_eq!(fs::read(moved.path().join("renamed/file"))?, b"first-0");
+    torrent.force_recheck().await?;
+    timeout(Duration::from_secs(5), torrent.wait_until_initialized()).await??;
+    assert!(torrent.stats().finished);
+    let id = torrent.id();
+    session.stop().await;
+    drop((session, handles));
+    let session = open().await?;
+    let torrent = session.get(id.into()).context("restored moved torrent")?;
+    timeout(Duration::from_secs(5), torrent.wait_until_initialized()).await??;
+    assert!(torrent.resumed_without_recheck());
+    check(torrent.clone(), "first").await?;
+    assert_eq!(session.file_cache.as_ref().unwrap().len(), 2);
+    session.stop().await;
+    Ok(())
+}

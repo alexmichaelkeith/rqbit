@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub(crate) mod cache;
 mod fs;
 pub(crate) mod opened_file;
 mod preallocate;

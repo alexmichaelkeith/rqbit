@@ -301,7 +301,8 @@ impl ManagedTorrent {
         validate_renames(&metadata, &names)?;
         let old_root = self.output_folder();
         let old_names = self.shared.renames.read().clone();
-        let handles = self.with_state(|state| {
+        #[cfg(unix)]
+        let file_cache = self.with_state(|state| {
             let ManagedTorrentState::Paused(paused) = state else {
                 return Err(StorageEditError::Busy);
             };
@@ -309,29 +310,38 @@ impl ManagedTorrent {
                 .files
                 .filesystem()
                 .ok_or(StorageEditError::Unsupported)?;
-            fs.opened_files
-                .iter()
-                .zip(&metadata.file_infos)
-                .map(|(file, info)| {
-                    if info.attrs.padding {
-                        return Ok(None);
-                    }
-                    let file = file.lock_read().map_err(|_| StorageEditError::Busy)?;
-                    Ok(Some(file.try_clone()?))
-                })
-                .collect::<Result<Vec<_>>>()
+            Ok(fs.file_cache.clone())
         })?;
         fs::create_dir_all(&root)?;
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(StorageEditError::InvalidPath);
         }
         let mut transaction = Transaction::default();
-        let mut opened_files = Vec::with_capacity(handles.len());
-        for (idx, (info, handle)) in metadata.file_infos.iter().zip(handles).enumerate() {
-            let Some(file) = handle else {
+        let mut opened_files = Vec::with_capacity(metadata.file_infos.len());
+        for (idx, info) in metadata.file_infos.iter().enumerate() {
+            if info.attrs.padding {
                 opened_files.push(OpenedFile::new_dummy());
                 continue;
-            };
+            }
+            // Clone just the current source. Collecting all descriptors up
+            // front would defeat the session cache on large directory moves.
+            let file = self.with_state(|state| -> Result<File> {
+                let ManagedTorrentState::Paused(paused) = state else {
+                    return Err(StorageEditError::Busy);
+                };
+                let fs = paused
+                    .files
+                    .filesystem()
+                    .ok_or(StorageEditError::Unsupported)?;
+                let original = fs
+                    .opened_files
+                    .get(idx)
+                    .ok_or(StorageEditError::InvalidFile)?;
+                let file = original
+                    .lock_read()
+                    .map_err(|_| StorageEditError::Changed)?;
+                Ok(file.try_clone()?)
+            })?;
             let old = old_names.get(&idx).unwrap_or(&info.relative_filename);
             let new = names.get(&idx).unwrap_or(&info.relative_filename);
             let src = old_root.join(old);
@@ -344,7 +354,12 @@ impl ManagedTorrent {
             } else {
                 file
             };
-            opened_files.push(OpenedFile::new(dest, file));
+            opened_files.push(OpenedFile::new(
+                dest,
+                file,
+                #[cfg(unix)]
+                file_cache.as_ref(),
+            )?);
         }
         transaction.validate()?;
         let mut state = self.locked.write();
@@ -352,6 +367,8 @@ impl ManagedTorrent {
             return Err(StorageEditError::Busy);
         };
         paused.files = Box::new(FilesystemStorage {
+            #[cfg(unix)]
+            file_cache,
             output_folder: root.clone(),
             opened_files,
             renames: names.clone(),

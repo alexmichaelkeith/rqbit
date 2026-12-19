@@ -135,6 +135,8 @@ struct OpenedFileLocked {
     #[allow(unused)]
     path: PathBuf,
     fd: Option<File>,
+    #[cfg(unix)]
+    cached: Option<super::cache::Entry>,
     #[cfg(windows)]
     tried_marking_sparse: bool,
 }
@@ -158,16 +160,44 @@ pub(crate) struct OpenedFile {
     file: RwLock<OpenedFileLocked>,
 }
 
+struct PayloadRead<'a> {
+    guard: RwLockReadGuard<'a, OpenedFileLocked>,
+    handle: Option<std::sync::Arc<File>>,
+}
+
+impl Deref for PayloadRead<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        self.handle
+            .as_deref()
+            .or(self.guard.fd.as_ref())
+            .expect("validated open file")
+    }
+}
+
 impl OpenedFile {
-    pub fn new(path: PathBuf, f: File) -> Self {
-        Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        f: File,
+        #[cfg(unix)] cache: Option<&std::sync::Arc<super::cache::FileCache>>,
+    ) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let (fd, cached) = match cache {
+            Some(cache) => (None, Some(super::cache::Entry::new(cache, f)?)),
+            None => (Some(f), None),
+        };
+        #[cfg(not(unix))]
+        let fd = Some(f);
+        Ok(Self {
             file: RwLock::new(OpenedFileLocked {
                 path,
-                fd: Some(f),
+                fd,
+                #[cfg(unix)]
+                cached,
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
-        }
+        })
     }
 
     pub fn new_dummy() -> Self {
@@ -183,10 +213,20 @@ impl OpenedFile {
         })
     }
 
-    pub fn lock_read(&self) -> crate::Result<impl Deref<Target = File>> {
-        RwLockReadGuard::try_map(self.file.read(), |f| f.as_ref())
-            .ok()
-            .ok_or(Error::FsFileIsNone)
+    pub fn lock_read(&self) -> anyhow::Result<impl Deref<Target = File>> {
+        let guard = self.file.read();
+        #[cfg(unix)]
+        let handle = guard
+            .cached
+            .as_ref()
+            .map(|entry| entry.get(&guard.path))
+            .transpose()?;
+        #[cfg(not(unix))]
+        let handle = None;
+        if guard.fd.is_none() && handle.is_none() {
+            return Err(Error::FsFileIsNone.into());
+        }
+        Ok(PayloadRead { guard, handle })
     }
 
     #[allow(dead_code)]

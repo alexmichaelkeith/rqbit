@@ -269,6 +269,11 @@ struct Opts {
     #[arg(long, env = "RQBIT_SOCKS_PROXY_URL")]
     socks_url: Option<String>,
 
+    /// Maximum cached payload files across filesystem torrents. Default is unlimited.
+    #[cfg(unix)]
+    #[arg(long, env = "RQBIT_MAX_OPEN_FILES")]
+    max_open_files: Option<std::num::NonZeroUsize>,
+
     /// How many torrents can be initializing (rehashing) at the same time
     #[arg(long, default_value = "5", env = "RQBIT_CONCURRENT_INIT_LIMIT")]
     concurrent_init_limit: usize,
@@ -745,6 +750,8 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         disable_trackers: opts.disable_trackers,
         trackers,
         peer_limit: opts.peer_limit,
+        #[cfg(unix)]
+        max_open_files: opts.max_open_files,
         seed_rules: Default::default(),
         activity_limits: librqbit::ActivityLimits {
             max_downloads: opts.max_active_downloads,

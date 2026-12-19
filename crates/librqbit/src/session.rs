@@ -188,6 +188,8 @@ pub struct Session {
     announce_port_tx: watch::Sender<Option<u16>>,
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
+    #[cfg(unix)]
+    pub(crate) file_cache: Option<Arc<crate::storage::filesystem::cache::FileCache>>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
     tracker_client: reqwest::Client,
@@ -577,6 +579,11 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    /// Maximum idle file descriptors retained across ordinary filesystem
+    /// torrents. In-flight I/O may temporarily retain additional descriptors.
+    /// None keeps a dedicated handle per file.
+    #[cfg(unix)]
+    pub max_open_files: Option<std::num::NonZeroUsize>,
     /// Optional share limits by category or exact tracker host.
     pub seed_rules: crate::SeedRules,
     /// Queue downloads and seeds separately. Unlimited by default.
@@ -658,6 +665,8 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             activity_limits: Default::default(),
+            #[cfg(unix)]
+            max_open_files: None,
             seed_rules: Default::default(),
             encryption: Default::default(),
             web_seed_origins: Vec::new(),
@@ -1049,6 +1058,8 @@ impl Session {
                     .filter(|u| opts.encryption != crate::EncryptionPolicy::Required || u.scheme() == "https")
                     .collect(),
                 resolver,
+                #[cfg(unix)]
+                file_cache: opts.max_open_files.map(crate::storage::filesystem::cache::FileCache::new),
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats { previous, ..Default::default() }),
