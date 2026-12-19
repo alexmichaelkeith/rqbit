@@ -19,6 +19,15 @@ OpenPVR's `Cargo.toml` selects the integration branch and its `Cargo.lock`
 records the exact revision. Keep engine fixes here rather than patching
 librqbit inline in OpenPVR; application policy belongs in OpenPVR.
 
+## Astra integration candidate
+
+See the [engine guide](ASTRA.md) for the changes on
+`openpvr/astra-20261219`, including the TCP and uTP listener defaults,
+tracker lifecycle, connection encryption, BEP 52 support, queue and seeding
+controls, HTTP endpoints, recovery behavior and the loopback comparison.
+OpenPVR continues to pin the upstream integration revision until it adopts
+the candidate.
+
 ## Changes still required by OpenPVR
 
 - **Piece demand:** one caller-controlled ordered queue, wakeups for changed
