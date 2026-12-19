@@ -269,7 +269,8 @@ impl TorrentStateInitializing {
             *self.metadata.lengths(),
             &self.metadata.file_infos,
         )
-        .context("error creating chunk tracker")?;
+        .context("error creating chunk tracker")?
+        .with_v2_layout(self.metadata.info.v2.clone());
 
         let hns = chunk_tracker.get_hns();
 

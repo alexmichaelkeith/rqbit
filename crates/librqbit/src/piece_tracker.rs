@@ -14,11 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use buffers::ByteBuf;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use rand::RngExt;
 mod rarity;
-use peer_binary_protocol::Piece;
 use rarity::Rarity;
 
 use crate::{
@@ -411,9 +409,10 @@ impl PieceTracker {
     /// Mark a chunk as downloaded. Returns the result indicating if the piece is complete.
     pub fn mark_chunk_downloaded(
         &mut self,
-        piece: &Piece<ByteBuf<'_>>,
+        chunk_info: &ChunkInfo,
+        wire_length: u32,
     ) -> Option<ChunkMarkingResult> {
-        self.chunks.mark_chunk_downloaded(piece)
+        self.chunks.mark_chunk_downloaded(chunk_info, wire_length)
     }
 
     /// Update which files are selected for download.

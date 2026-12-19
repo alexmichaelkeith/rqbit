@@ -21,7 +21,10 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
-use librqbit_core::lengths::Lengths;
+use librqbit_core::{
+    constants::CHUNK_SIZE,
+    lengths::{ChunkInfo, Lengths, ValidPieceIndex},
+};
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
@@ -177,6 +180,58 @@ pub struct TorrentMetadata {
 }
 
 impl TorrentMetadata {
+    /// Total payload bytes, excluding BEP 52 piece-alignment gaps.
+    pub fn payload_length(&self) -> u64 {
+        self.info
+            .v2
+            .as_ref()
+            .map_or_else(|| self.lengths().total_length(), |l| l.payload_length)
+    }
+
+    fn payload_piece_length(&self, piece: ValidPieceIndex) -> u32 {
+        self.info.v2.as_ref().map_or_else(
+            || self.lengths().piece_length(piece),
+            |l| l.pieces[piece.get_usize()].bytes,
+        )
+    }
+
+    pub fn v2_info_hash(&self) -> Option<librqbit_core::Id32> {
+        self.info.v2.as_ref().map(|v| v.info_hash)
+    }
+
+    // BEP 52's last piece of each file can be short. Gaps in the aligned
+    // storage layout are implicit and must never be requested on the wire.
+    fn wire_length(&self, piece: ValidPieceIndex) -> u32 {
+        if let Some(layout) = &self.info.v2
+            && !layout.hybrid
+        {
+            return layout.pieces[piece.get() as usize].bytes;
+        }
+        self.lengths().piece_length(piece)
+    }
+
+    fn wire_chunk(&self, mut chunk: ChunkInfo) -> Option<ChunkInfo> {
+        let remaining = self
+            .wire_length(chunk.piece_index)
+            .checked_sub(chunk.offset)?;
+        chunk.size = chunk.size.min(remaining);
+        (chunk.size > 0).then_some(chunk)
+    }
+
+    fn received_chunk(&self, piece: ValidPieceIndex, begin: u32, length: u32) -> Option<ChunkInfo> {
+        let storage_len = self
+            .lengths()
+            .piece_length(piece)
+            .checked_sub(begin)?
+            .min(CHUNK_SIZE);
+        let chunk = self.wire_chunk(self.lengths().chunk_info_from_received_data(
+            piece,
+            begin,
+            storage_len,
+        )?)?;
+        (chunk.size == length).then_some(chunk)
+    }
+
     pub(crate) fn new(
         info: ValidatedTorrentMetaV1Info<ByteBufOwned>,
         torrent_bytes: Bytes,
@@ -601,7 +656,7 @@ impl ManagedTorrent {
                 .metadata
                 .load()
                 .as_ref()
-                .map(|r| r.info.lengths().total_length())
+                .map(|r| r.payload_length())
                 .unwrap_or_default(),
             file_progress: Vec::new(),
             state: S::Error,

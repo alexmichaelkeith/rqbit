@@ -19,15 +19,56 @@ use crate::{
     type_aliases::{BF, FileInfos, PeerHandle},
 };
 
-pub fn update_hash_from_file<Sha1: ISha1>(
+// Hybrids must satisfy both hashes. Storage reads may span hashing blocks
+// and include the compatibility padding that is excluded from v2 hashes.
+struct PieceVerifier {
+    compatibility: Option<Sha1>,
+    v2: Option<librqbit_core::v2::PieceVerifier>,
+}
+impl PieceVerifier {
+    fn new(torrent: &ValidatedTorrentMetaV1Info<ByteBufOwned>, piece: ValidPieceIndex) -> Self {
+        let layout = torrent.v2.as_ref();
+        Self {
+            compatibility: layout.is_none_or(|l| l.hybrid).then(Sha1::new),
+            v2: layout.map(|l| l.pieces[piece.get() as usize].verifier()),
+        }
+    }
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some(v) = self.compatibility.as_mut() {
+            v.update(bytes);
+        }
+        if let Some(v) = self.v2.as_mut() {
+            v.update(bytes);
+        }
+    }
+    fn check(
+        self,
+        torrent: &ValidatedTorrentMetaV1Info<ByteBufOwned>,
+        piece: ValidPieceIndex,
+    ) -> Option<bool> {
+        if let Some(v) = self.v2
+            && !v.finish()
+        {
+            return Some(false);
+        }
+        if let Some(h) = self.compatibility {
+            return torrent.info().compare_hash(piece.get(), h.finish());
+        }
+        Some(true)
+    }
+}
+fn update_hash_from_file(
     file_id: usize,
     file_info: &FileInfo,
     mut pos: u64,
     files: &dyn TorrentStorage,
-    hash: &mut Sha1,
+    hash: &mut PieceVerifier,
     buf: &mut [u8],
     mut bytes_to_read: usize,
 ) -> anyhow::Result<()> {
+    if file_info.attrs.padding && hash.compatibility.is_none() {
+        return Ok(());
+    }
     let mut read = 0;
     while bytes_to_read > 0 {
         let chunk = std::cmp::min(buf.len(), bytes_to_read);
@@ -115,10 +156,13 @@ impl<'a> FileOps<'a> {
             }
 
             piece_files.clear();
-            let mut computed_hash = Sha1::new();
+            let mut computed_hash = PieceVerifier::new(self.torrent, piece_info.piece_index);
             let mut piece_remaining = piece_info.len as usize;
             let mut some_files_broken = false;
-            progress.fetch_add(piece_info.len as u64, Ordering::Relaxed);
+            let bytes = self.torrent.v2.as_ref().map_or(piece_info.len, |v| {
+                v.pieces[piece_info.piece_index.get_usize()].bytes
+            });
+            progress.fetch_add(bytes as u64, Ordering::Relaxed);
 
             while piece_remaining > 0 {
                 let mut to_read_in_file: usize =
@@ -170,10 +214,8 @@ impl<'a> FileOps<'a> {
                 continue;
             }
 
-            if self
-                .torrent
-                .info()
-                .compare_hash(piece_info.piece_index.get(), computed_hash.finish())
+            if computed_hash
+                .check(self.torrent, piece_info.piece_index)
                 .context("bug: either torrent info broken or we have a bug - piece index invalid")?
             {
                 have_pieces.set(piece_info.piece_index.get() as usize, true);
@@ -188,7 +230,7 @@ impl<'a> FileOps<'a> {
             return Ok(true);
         }
 
-        let mut h = Sha1::new();
+        let mut h = PieceVerifier::new(self.torrent, piece_index);
         let piece_length = self.torrent.lengths().piece_length(piece_index);
         let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
         let mut buf = vec![0u8; std::cmp::min(65536, piece_length as usize)];
@@ -234,11 +276,7 @@ impl<'a> FileOps<'a> {
             absolute_offset = 0;
         }
 
-        match self
-            .torrent
-            .info()
-            .compare_hash(piece_index.get(), h.finish())
-        {
+        match h.check(self.torrent, piece_index) {
             Some(true) => {
                 trace!("piece={} hash matches", piece_index);
                 Ok(true)

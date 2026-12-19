@@ -77,19 +77,58 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
 
-struct ParsedTorrentFile {
+pub(crate) struct ParsedTorrentFile {
     meta: TorrentMetaV1Owned,
+    v2: Option<Arc<librqbit_core::v2::V2Layout>>,
     torrent_bytes: Bytes,
 }
 
-fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
+pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
     trace!(
         "all fields in torrent: {:#?}",
         bencode::dyn_from_bytes::<ByteBuf>(&bytes)
     );
+    // Avoid building a second object tree for legacy torrents.
+    if bytes.windows(15).any(|s| s == b"12:meta version")
+        || bytes.windows(11).any(|s| s == b"9:file tree")
+    {
+        let mut raw: librqbit_core::v2::TorrentMetaV2 =
+            bencode::from_bytes(&bytes).map_err(|e| e.into_kind())?;
+        if raw.info.data.meta_version.is_some() || raw.info.data.file_tree.is_some() {
+            use sha1w::{ISha1, Sha1};
+            let raw_bytes = raw.info.raw_bytes.clone();
+            let announce = raw.announce.take();
+            let announce_list = std::mem::take(&mut raw.announce_list);
+            let (data, layout) = raw.validate()?;
+            let info_hash = if layout.hybrid {
+                let mut hash = Sha1::new();
+                hash.update(raw_bytes.as_ref());
+                Id20::new(hash.finish())
+            } else {
+                layout.info_hash.truncate_for_dht()
+            };
+            return Ok(ParsedTorrentFile {
+                meta: TorrentMetaV1Owned {
+                    announce,
+                    announce_list,
+                    info_hash,
+                    info: bencode::WithRawBytes { data, raw_bytes },
+                    comment: None,
+                    created_by: None,
+                    creation_date: None,
+                    encoding: None,
+                    publisher: None,
+                    publisher_url: None,
+                },
+                v2: Some(Arc::new(layout)),
+                torrent_bytes: bytes,
+            });
+        }
+    }
     let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)?;
     Ok(ParsedTorrentFile {
         meta: parsed.clone_to_owned(Some(&bytes)),
+        v2: None,
         torrent_bytes: bytes,
     })
 }
@@ -1333,7 +1372,11 @@ impl Session {
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
                         metadata: Some(TorrentMetadata::new(
-                            torrent.meta.info.data.validate()?,
+                            {
+                                let mut info = torrent.meta.info.data.validate()?;
+                                info.v2 = torrent.v2;
+                                info
+                            },
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),

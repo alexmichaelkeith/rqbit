@@ -254,6 +254,12 @@ pub struct ValidatedTorrentMetaV1Info<BufType> {
     encoding: &'static Encoding,
     lengths: Lengths,
     info: TorrentMetaV1Info<BufType>,
+    #[cfg(any(
+        feature = "sha1-ring",
+        feature = "sha1-crypto-hash",
+        feature = "sha1-rustcrypto"
+    ))]
+    pub v2: Option<std::sync::Arc<crate::v2::V2Layout>>,
 }
 
 impl<BufType: AsRef<[u8]>> ValidatedTorrentMetaV1Info<BufType> {
@@ -315,6 +321,12 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
             encoding,
             lengths,
             info: self,
+            #[cfg(any(
+                feature = "sha1-ring",
+                feature = "sha1-crypto-hash",
+                feature = "sha1-rustcrypto"
+            ))]
+            v2: None,
         };
 
         // Ensure:

@@ -6,7 +6,7 @@ use std::{
 
 use crate::Magnet;
 use anyhow::{Context, bail};
-use librqbit_core::{spawn_utils::spawn, torrent_metainfo::torrent_from_bytes};
+use librqbit_core::spawn_utils::spawn;
 use notify::Watcher;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, debug_span, error, trace, warn};
@@ -103,7 +103,8 @@ fn watch_thread(
             .context("error opening")?
             .read_to_end(&mut buf)
             .context("error reading")?;
-        torrent_from_bytes(&buf).context("invalid .torrent file")?;
+        let buf = bytes::Bytes::from(buf);
+        crate::session::torrent_from_bytes(buf.clone()).context("invalid .torrent file")?;
         Ok(AddTorrent::from_bytes(buf))
     }
 

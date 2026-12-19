@@ -26,6 +26,7 @@ pub struct BencodeDeserializer<'de> {
     field_context: ErrorContext<'de>,
     field_context_did_not_fit: u8,
     parsing_key: bool,
+    canonical: bool,
     depth: usize,
     max_depth: usize,
 }
@@ -37,6 +38,7 @@ impl<'de> BencodeDeserializer<'de> {
             field_context: Default::default(),
             field_context_did_not_fit: 0,
             parsing_key: false,
+            canonical: false,
             depth: 0,
             max_depth: DEFAULT_MAX_DEPTH,
         }
@@ -51,6 +53,18 @@ impl<'de> BencodeDeserializer<'de> {
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
         self
+    }
+
+    /// Check the exact bencoding of a hashed dictionary, including ignored
+    /// extension fields. Keep the permissive parser for noncanonical peers.
+    pub fn validate_canonical(buf: &'de [u8]) -> Result<(), Error> {
+        let mut de = Self::new_from_buf(buf);
+        de.canonical = true;
+        <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut de)?;
+        if !de.buf.is_empty() {
+            return Err(Error::BytesRemaining(de.buf.len()));
+        }
+        Ok(())
     }
 
     pub fn into_remaining(self) -> &'de [u8] {
@@ -73,6 +87,13 @@ impl<'de> BencodeDeserializer<'de> {
         self.parse_first_byte(b'i', Error::InvalidValue)?;
         match atoi(self.buf) {
             (v, len) if len > 0 && self.buf.get(len) == Some(&b'e') => {
+                if self.canonical
+                    && ((len > 1 && self.buf[0] == b'0')
+                        || self.buf.starts_with(b"-0")
+                        || self.buf[0] == b'+')
+                {
+                    return Err(Error::InvalidValue);
+                }
                 self.buf = &self.buf[len + 1..];
                 Ok(v)
             }
@@ -83,6 +104,9 @@ impl<'de> BencodeDeserializer<'de> {
     fn parse_bytes(&mut self) -> Result<&'de [u8], Error> {
         let b = match usize::from_radix_10(self.buf) {
             (v, len) if len > 0 && self.buf.get(len) == Some(&b':') => {
+                if self.canonical && len > 1 && self.buf[0] == b'0' {
+                    return Err(Error::InvalidValue);
+                }
                 self.buf = unsafe { self.buf.get_unchecked(len + 1..) };
                 let (bytes, rest) = self.buf.split_at_checked(v).ok_or(Error::Eof)?;
                 self.buf = rest;
@@ -432,7 +456,10 @@ impl<'de> serde::de::Deserializer<'de> for &mut BencodeDeserializer<'de> {
     {
         self.parse_first_byte(b'd', Error::InvalidValue)?;
         self.enter_container()?;
-        let r = visitor.visit_map(MapAccess { de: self });
+        let r = visitor.visit_map(MapAccess {
+            de: self,
+            previous_key: None,
+        });
         self.depth -= 1;
         r
     }
@@ -477,6 +504,7 @@ impl<'de> serde::de::Deserializer<'de> for &mut BencodeDeserializer<'de> {
 }
 
 struct MapAccess<'a, 'de> {
+    previous_key: Option<&'de [u8]>,
     de: &'a mut BencodeDeserializer<'de>,
 }
 
@@ -494,6 +522,15 @@ impl<'de> serde::de::MapAccess<'de> for MapAccess<'_, 'de> {
         if self.de.buf.starts_with(b"e") {
             self.de.buf = &self.de.buf[1..];
             return Ok(None);
+        }
+        if self.de.canonical {
+            // Borrow the key without advancing the visitor.
+            let mut peek = BencodeDeserializer::new_from_buf(self.de.buf);
+            let key = peek.parse_bytes()?;
+            if self.previous_key.is_some_and(|previous| previous >= key) {
+                return Err(Error::InvalidValue);
+            }
+            self.previous_key = Some(key);
         }
         self.de.parsing_key = true;
         let retval = seed.deserialize(&mut *self.de)?;
@@ -879,4 +916,23 @@ mod tests {
         let r: Result<BencodeValue<ByteBufOwned>, _> = serde::Deserialize::deserialize(&mut de);
         assert!(r.is_err());
     }
+}
+
+#[test]
+fn v2_canonical_encoding_checks_ignored_keys_and_values() {
+    for bad in [
+        b"d1:xi0e1:xi1ee".as_slice(),
+        b"d1:xd1:bi0e1:ai0eee",
+        b"i-0e",
+        b"i001e",
+        b"i+2e",
+        b"01:a",
+        b"i1ei1e",
+    ] {
+        assert!(
+            BencodeDeserializer::validate_canonical(bad).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(BencodeDeserializer::validate_canonical(b"d0:i0e1:ali-1e0:ee").is_ok());
 }

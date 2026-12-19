@@ -1578,7 +1578,7 @@ impl PeerHandler {
             }
         };
 
-        let chunk_info = match self.state.lengths.chunk_info_from_received_data(
+        let chunk_info = match self.state.metadata.received_chunk(
             piece_index,
             request.begin,
             request.length,
@@ -1805,7 +1805,12 @@ impl PeerHandler {
                 }
             };
 
-            for chunk in self.state.lengths.iter_chunk_infos(next) {
+            for chunk in self
+                .state
+                .lengths
+                .iter_chunk_infos(next)
+                .map_while(|chunk| self.state.metadata.wire_chunk(chunk))
+            {
                 if !self
                     .state
                     .lock_read("need chunk")
@@ -1919,7 +1924,7 @@ impl PeerHandler {
             .lengths
             .validate_piece_index(piece.index)
             .with_context(|| format!("peer sent an invalid piece {}", piece.index))?;
-        let chunk_info = match self.state.lengths.chunk_info_from_received_data(
+        let chunk_info = match self.state.metadata.received_chunk(
             piece_index,
             piece.begin,
             piece.len().try_into().context("bug")?,
@@ -2014,7 +2019,10 @@ impl PeerHandler {
 
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
+                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(
+                    chunk_info,
+                    state.metadata.wire_length(chunk_info.piece_index),
+                );
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
                 match chunk_marking_result {
@@ -2064,7 +2072,8 @@ impl PeerHandler {
                     }
 
                     // Global piece counters.
-                    let piece_len = state.lengths.piece_length(chunk_info.piece_index) as u64;
+                    let piece_len =
+                        state.metadata.payload_piece_length(chunk_info.piece_index) as u64;
                     state
                         .stats
                         .downloaded_and_checked_bytes
@@ -2081,7 +2090,7 @@ impl PeerHandler {
                         .stats
                         .have_bytes
                         .fetch_add(piece_len, Ordering::Release);
-                    if before + piece_len == state.lengths.total_length()
+                    if before + piece_len == state.metadata.payload_length()
                         && let Some(handle) = state.trackers.lock().as_ref()
                     {
                         handle.completed();

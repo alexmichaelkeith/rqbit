@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use buffers::ByteBuf;
 use librqbit_core::lengths::{ChunkInfo, Lengths, ValidPieceIndex};
-use peer_binary_protocol::Piece;
 use tracing::{debug, trace};
 
 use crate::{
@@ -13,6 +11,7 @@ use crate::{
 };
 
 pub struct ChunkTracker {
+    v2: Option<std::sync::Arc<librqbit_core::v2::V2Layout>>,
     // This forms the basis of a "queue" to pull from.
     // It's set to 1 if we need a piece, but the moment we start requesting a peer,
     // it's set to 0.
@@ -170,6 +169,7 @@ impl ChunkTracker {
         // last needed piece for each file. But let's keep simple for now.
 
         let mut ct = Self {
+            v2: None,
             chunk_status: compute_chunk_have_status(&lengths, have_pieces.as_slice())
                 .context("error computing chunk status")?,
             queue_pieces: needed_pieces,
@@ -218,11 +218,29 @@ impl ChunkTracker {
         &self.hns
     }
 
+    pub(crate) fn with_v2_layout(
+        mut self,
+        layout: Option<std::sync::Arc<librqbit_core::v2::V2Layout>>,
+    ) -> Self {
+        if layout.is_some() {
+            self.v2 = layout;
+            self.hns = self.calc_hns();
+        }
+        self
+    }
+
+    fn payload_bytes(&self, piece: ValidPieceIndex) -> u64 {
+        self.v2.as_ref().map_or_else(
+            || self.lengths.piece_length(piece),
+            |v2| v2.pieces[piece.get_usize()].bytes,
+        ) as u64
+    }
+
     fn calc_hns(&self) -> HaveNeededSelected {
         let mut hns = HaveNeededSelected::default();
         for piece in self.lengths.iter_piece_infos() {
             let id = piece.piece_index.get() as usize;
-            let len = piece.len as u64;
+            let len = self.payload_bytes(piece.piece_index);
             let is_have = self.have.as_slice()[id];
             let is_selected = self.selected[id];
             let is_needed = is_selected && !is_have;
@@ -278,7 +296,7 @@ impl ChunkTracker {
         self.queue_pieces.set(id, false);
         if !self.have.as_slice()[id] {
             self.have.as_slice_mut().set(id, true);
-            let len = self.lengths.piece_length(idx) as u64;
+            let len = self.payload_bytes(idx);
             self.hns.have_bytes += len;
             if self.selected[id] {
                 self.hns.needed_bytes -= len;
@@ -309,22 +327,21 @@ impl ChunkTracker {
     // return true if the whole piece is marked downloaded
     pub fn mark_chunk_downloaded(
         &mut self,
-        piece: &Piece<ByteBuf<'_>>,
+        chunk_info: &ChunkInfo,
+        wire_length: u32,
     ) -> Option<ChunkMarkingResult> {
-        let chunk_info = self.lengths.chunk_info_from_received_data(
-            self.lengths.validate_piece_index(piece.index)?,
-            piece.begin,
-            piece.len().try_into().unwrap(),
-        )?;
-        let chunk_range = self.lengths.chunk_range(chunk_info.piece_index);
-        let chunk_range = self.chunk_status.get_mut(chunk_range).unwrap();
+        let storage_range = self.lengths.chunk_range(chunk_info.piece_index);
+        let chunk_range = self
+            .chunk_status
+            .get_mut(storage_range)?
+            .get_mut(..wire_length.div_ceil(librqbit_core::constants::CHUNK_SIZE) as usize)?;
         if chunk_range.all() {
             return Some(ChunkMarkingResult::PreviouslyCompleted);
         }
         chunk_range.set(chunk_info.chunk_index as usize, true);
         trace!(
             "piece={}, chunk_info={:?}, bits={:?}",
-            piece.index, chunk_info, chunk_range,
+            chunk_info.piece_index, chunk_info, chunk_range,
         );
 
         if chunk_range.all() {

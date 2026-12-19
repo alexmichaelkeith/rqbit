@@ -785,3 +785,84 @@ async fn clean_resume_skips_payload_and_rechecks_same_size_replacement() -> anyh
     session.stop().await;
     Ok(())
 }
+fn v2_pair_info() -> (Vec<u8>, librqbit_core::Id32) {
+    use sha1w::{ISha256, Sha256};
+    let digest = |data: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(data);
+        h.finish()
+    };
+    let mut info = b"d9:file treed1:ad0:d6:lengthi3e11:pieces root32:".to_vec();
+    info.extend(digest(b"abc"));
+    info.extend(b"ee1:bd0:d6:lengthi2e11:pieces root32:");
+    info.extend(digest(b"de"));
+    info.extend(b"eee12:meta versioni2e4:name4:pair12:piece lengthi65536ee");
+    let hash = librqbit_core::Id32::new(digest(&info));
+    (info, hash)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_aligned_files_transfer_without_padding() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let (info, hash) = v2_pair_info();
+    let torrent = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    std::fs::create_dir(src.path().join("pair"))?;
+    std::fs::write(src.path().join("pair/a"), b"abc")?;
+    std::fs::write(src.path().join("pair/b"), b"de")?;
+    let seed = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let client = Session::new_with_opts(
+        dst.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let s = seed
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seeder")?;
+    timeout(Duration::from_secs(8), s.wait_until_completed()).await??;
+    assert_eq!(s.info_hash(), hash.truncate_for_dht());
+    assert_eq!(s.with_metadata(|m| m.v2_info_hash())?, Some(hash));
+    let h = client
+        .add_torrent(
+            AddTorrent::from_bytes(torrent),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![seed.listen_addr().unwrap()]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("leecher")?;
+    timeout(Duration::from_secs(12), h.wait_until_completed()).await??;
+    assert_eq!(std::fs::read(dst.path().join("pair/a"))?, b"abc");
+    assert_eq!(std::fs::read(dst.path().join("pair/b"))?, b"de");
+    assert!(!dst.path().join("pair/.pad").exists());
+    assert_eq!(h.stats().total_bytes, 5);
+    assert_eq!(h.stats().progress_bytes, 5);
+    assert_eq!(h.transfer_totals().downloaded_bytes, 5);
+    tokio::join!(seed.stop(), client.stop());
+    Ok(())
+}

@@ -71,7 +71,7 @@ impl TorrentStateLive {
         Box::new(TrackerStats {
             transfers: self.shared.transfers.clone(),
             live: self.stats.clone(),
-            total: self.lengths.total_length(),
+            total: self.metadata.payload_length(),
             reports: self.shared.tracker_reports.clone(),
             private: self.private_peers.clone(),
         })
