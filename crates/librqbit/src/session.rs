@@ -572,7 +572,7 @@ impl Default for SessionOptions {
             fastresume: false,
             persistence: None,
             peer_id: None,
-            listen: None,
+            listen: Some(ListenerOptions::default()),
             connect: None,
             default_storage_factory: None,
             cancellation_token: None,
@@ -1507,6 +1507,10 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                peer_limit: crate::limits::PeerLimit::new(
+                    opts.peer_limit.or(self.peer_limit).unwrap_or(128),
+                ),
+                ratelimits: Limits::new(opts.ratelimits),
                 transfers: Arc::new(crate::torrent_state::Transfers {
                     uploaded: opts.initial_transfer_totals.uploaded_bytes.into(),
                     downloaded: opts.initial_transfer_totals.downloaded_bytes.into(),
@@ -1522,9 +1526,7 @@ impl Session {
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
                     output_folder,
-                    ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
-                    peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },

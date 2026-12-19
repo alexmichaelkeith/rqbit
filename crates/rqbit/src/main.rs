@@ -179,9 +179,14 @@ struct Opts {
     #[arg(long, value_enum, default_value = "preferred")]
     encryption: PeerEncryption,
 
-    /// Enable to listen and connect over uTP
+    /// Disable uTP listening and outgoing uTP connections.
+    #[arg(long, env = "RQBIT_UTP_LISTEN_DISABLE")]
+    disable_utp_listen: bool,
+
+    /// Retained for compatibility. uTP is enabled by default.
     #[arg(
         long = "experimental-enable-utp-listen",
+        hide = true,
         env = "RQBIT_EXPERIMENTAL_UTP_LISTEN_ENABLE"
     )]
     enable_utp_listen: bool,
@@ -619,7 +624,10 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         Default::default()
     };
 
-    let listen_mode = match (!opts.disable_tcp_listen, opts.enable_utp_listen) {
+    let listen_mode = match (
+        !opts.disable_tcp_listen,
+        opts.enable_utp_listen || !opts.disable_utp_listen,
+    ) {
         (true, false) => Some(ListenerMode::TcpOnly),
         (false, true) => Some(ListenerMode::UtpOnly),
         (true, true) => Some(ListenerMode::TcpAndUtp),

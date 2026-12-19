@@ -40,7 +40,7 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
-use crate::limits::LimitsConfig;
+use crate::limits::{Limits, PeerLimit, TorrentLimits};
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
@@ -150,9 +150,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
-    pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
-    pub peer_limit: Option<usize>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -221,6 +219,8 @@ pub struct ManagedTorrentShared {
     pub trackers: HashSet<url::Url>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
+    pub(crate) peer_limit: Arc<PeerLimit>,
+    pub(crate) ratelimits: Limits,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -269,6 +269,26 @@ impl ManagedTorrent {
             uploaded_bytes: self.shared.transfers.uploaded.load(Ordering::Relaxed),
             downloaded_bytes: self.shared.transfers.downloaded.load(Ordering::Relaxed),
         }
+    }
+
+    /// Current per-torrent caps in addition to any session limits.
+    pub fn limits(&self) -> TorrentLimits {
+        TorrentLimits {
+            peer_limit: self.shared.peer_limit.get(),
+            rates: self.shared.ratelimits.get_config(),
+        }
+    }
+
+    /// Changing caps leaves existing peer connections intact. New peers wait
+    /// for usage to fall under the cap. The settings survive pause/resume.
+    pub fn set_limits(&self, config: TorrentLimits) {
+        self.shared.peer_limit.set(config.peer_limit);
+        self.shared
+            .ratelimits
+            .set_upload_bps(config.rates.upload_bps);
+        self.shared
+            .ratelimits
+            .set_download_bps(config.rates.download_bps);
     }
 
     pub fn id(&self) -> TorrentId {

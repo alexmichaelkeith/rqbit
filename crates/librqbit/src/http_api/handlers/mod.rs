@@ -60,6 +60,8 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
             "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
             "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
             "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
+            "GET /torrents/{id_or_infohash}/limits": "Get the torrent's peer and transfer limits",
+            "POST /torrents/{id_or_infohash}/limits": "Set the torrent's peer limit and transfer rates in bytes per second",
             "POST /torrents/{id_or_infohash}/pause": "Pause torrent",
             "POST /torrents/{id_or_infohash}/start": "Resume torrent",
             "POST /torrents/{id_or_infohash}/forget": "Forget about the torrent, keep the files",
@@ -105,11 +107,19 @@ pub fn make_api_router(state: ApiState) -> Router {
             "/torrents/{id}/stream/{file_id}/{*filename}",
             get(streaming::h_torrent_stream_file),
         )
+        .route(
+            "/torrents/{id}/limits",
+            get(configure::h_get_torrent_limits),
+        )
         .route("/torrents/limits", get(configure::h_get_session_ratelimits));
 
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route(
+                "/torrents/{id}/limits",
+                post(configure::h_set_torrent_limits),
+            )
             .route(
                 "/torrents/limits",
                 post(configure::h_update_session_ratelimits),

@@ -1,4 +1,8 @@
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Path, State},
+    response::IntoResponse,
+};
 
 use super::ApiState;
 use crate::{
@@ -26,4 +30,21 @@ pub async fn h_update_session_ratelimits(
 pub async fn h_get_session_ratelimits(State(state): State<ApiState>) -> Result<impl IntoResponse> {
     let config = state.api.session().ratelimits.get_config();
     Ok(Json(config))
+}
+
+pub async fn h_get_torrent_limits(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.mgr_handle(id)?.limits()))
+}
+
+pub async fn h_set_torrent_limits(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+    Json(limits): Json<crate::limits::TorrentLimits>,
+) -> Result<impl IntoResponse> {
+    let torrent = state.api.mgr_handle(id)?;
+    torrent.set_limits(limits);
+    Ok(Json(torrent.limits()))
 }

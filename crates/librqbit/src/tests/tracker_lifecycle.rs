@@ -403,3 +403,101 @@ async fn mse_preferred_reconnects_to_plain_peer_while_required_never_writes_plai
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp_and_utp()
+-> anyhow::Result<()> {
+    use crate::{
+        ConnectionOptions, EncryptionPolicy,
+        limits::{LimitsConfig, TorrentLimits},
+    };
+    super::test_util::setup_test_logging();
+    let opts = SessionOptions::default()
+        .listen
+        .context("no default listener")?;
+    assert!(opts.mode.tcp_enabled() && opts.mode.utp_enabled());
+    assert!(!opts.enable_upnp_port_forwarding);
+    let loopback = ListenerOptions {
+        listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+        ..opts
+    };
+    let mut torrent = metainfo("http://127.0.0.1:1");
+    let key = b"7:privatei1e";
+    let offset = torrent.windows(key.len()).position(|s| s == key).unwrap();
+    torrent.drain(offset..offset + key.len());
+
+    let src = tempfile::tempdir()?;
+    std::fs::write(src.path().join("test"), b"abc")?;
+    let seed = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            encryption: EncryptionPolicy::Required,
+            listen: Some(loopback.clone()),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let handle = seed
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                peer_limit: Some(3),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seed")?;
+    timeout(Duration::from_secs(8), handle.wait_until_completed()).await??;
+    assert_eq!(handle.limits().peer_limit, 3);
+    let caps = TorrentLimits {
+        peer_limit: 2,
+        rates: LimitsConfig {
+            upload_bps: std::num::NonZeroU32::new(8000),
+            download_bps: std::num::NonZeroU32::new(3000),
+        },
+    };
+    handle.set_limits(caps);
+    seed.pause(&handle).await?;
+    assert_eq!(handle.limits(), caps);
+    seed.unpause(&handle).await?;
+    assert_eq!(handle.limits(), caps);
+
+    for enable_tcp in [true, false] {
+        // Permit exactly one transport per client, both on the seed's advertised port.
+        let dst = tempfile::tempdir()?;
+        let client = Session::new_with_opts(
+            dst.path().into(),
+            SessionOptions {
+                listen: (!enable_tcp).then(|| loopback.clone()),
+                connect: Some(ConnectionOptions {
+                    enable_tcp,
+                    ..Default::default()
+                }),
+                encryption: EncryptionPolicy::Preferred,
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+        .await?;
+        let h = client
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.clone()),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![seed.listen_addr().unwrap()]),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("client")?;
+        timeout(Duration::from_secs(12), h.wait_until_completed()).await??;
+        assert_eq!(std::fs::read(dst.path().join("test"))?, b"abc");
+        client.stop().await;
+    }
+    assert_eq!(handle.transfer_totals().uploaded_bytes, 6);
+    seed.stop().await;
+    Ok(())
+}

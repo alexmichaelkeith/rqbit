@@ -12,44 +12,60 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
+struct ConfiguredRate {
+    bps: NonZeroU32,
+    limiter: RateLimiter,
+}
+
 struct Limit {
-    limiter: ArcSwapOption<RateLimiter>,
-    current_bps: std::sync::atomic::AtomicU32,
+    limiter: ArcSwapOption<ConfiguredRate>,
+    changed: tokio::sync::Notify,
 }
 
 impl Limit {
-    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
+    fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<ConfiguredRate>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        // A full block must fit even when the configured rate is lower than
+        // one block/second. Governor accounts for the debt on the next request.
+        let burst = bps.max(NonZeroU32::new(librqbit_core::constants::CHUNK_SIZE).unwrap());
+        Some(Arc::new(ConfiguredRate {
+            bps,
+            limiter: RateLimiter::direct(Quota::per_second(bps).allow_burst(burst)),
+        }))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
-        use std::sync::atomic::AtomicU32;
         Self {
             limiter: ArcSwapOption::new(Self::new_inner(bps)),
-            current_bps: AtomicU32::new(bps.map(|v| v.get()).unwrap_or(0)),
+            changed: Default::default(),
         }
     }
 
     async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
-        let lim = self.limiter.load().clone();
-        if let Some(rl) = lim.as_ref() {
-            rl.until_n_ready(size).await?;
+        loop {
+            let changed = self.changed.notified();
+            let Some(rl) = self.limiter.load_full() else {
+                return Ok(());
+            };
+            tokio::select! {
+                _ = changed => continue,
+                result = rl.limiter.until_n_ready(size) => {
+                    result?;
+                    return Ok(());
+                }
+            }
         }
-        Ok(())
     }
 
     fn set(&self, limit: Option<NonZeroU32>) {
-        use std::sync::atomic::Ordering;
-        let new = Self::new_inner(limit);
-        self.limiter.swap(new);
-        self.current_bps
-            .store(limit.map(|v| v.get()).unwrap_or(0), Ordering::Relaxed);
+        if self.get() != limit {
+            self.limiter.store(Self::new_inner(limit));
+            self.changed.notify_waiters();
+        }
     }
 
     fn get(&self) -> Option<NonZeroU32> {
-        use std::sync::atomic::Ordering;
-        NonZeroU32::new(self.current_bps.load(Ordering::Relaxed))
+        self.limiter.load().as_ref().map(|rate| rate.bps)
     }
 }
 
@@ -95,5 +111,110 @@ impl Limits {
             upload_bps: self.get_upload_bps(),
             download_bps: self.get_download_bps(),
         }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct TorrentLimits {
+    pub peer_limit: usize,
+    #[serde(flatten)]
+    pub rates: LimitsConfig,
+}
+
+// Incoming sockets must never wait for an outbound connection to release
+// capacity. Only the single peer-adder task waits for a free slot.
+#[derive(Default)]
+struct PeerUsage {
+    used: usize,
+    limit: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerLimit {
+    usage: parking_lot::Mutex<PeerUsage>,
+    available: tokio::sync::Notify,
+}
+
+pub(crate) struct PeerPermit(Arc<PeerLimit>);
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        self.0.usage.lock().used -= 1;
+        self.0.available.notify_one();
+    }
+}
+
+impl PeerLimit {
+    pub fn new(limit: usize) -> Arc<Self> {
+        let peers = Arc::new(Self::default());
+        peers.set(limit);
+        peers
+    }
+
+    pub fn get(&self) -> usize {
+        self.usage.lock().limit
+    }
+
+    pub fn set(&self, limit: usize) {
+        self.usage.lock().limit = limit;
+        self.available.notify_one();
+    }
+
+    pub fn try_acquire(self: &Arc<Self>) -> Option<PeerPermit> {
+        let mut usage = self.usage.lock();
+        if usage.used >= usage.limit {
+            return None;
+        }
+        usage.used += 1;
+        Some(PeerPermit(self.clone()))
+    }
+
+    pub async fn acquire(self: &Arc<Self>) -> PeerPermit {
+        loop {
+            if let Some(permit) = self.try_acquire() {
+                return permit;
+            }
+            self.available.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn torrent_limits_shrink_wait_and_grow_without_dropping_active_peers() {
+        let peers = PeerLimit::new(2);
+        let a = peers.try_acquire().unwrap();
+        let b = peers.try_acquire().unwrap();
+        let waiting = peers.acquire();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        peers.set(1);
+        drop(a);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        peers.set(2);
+        assert!(futures::poll!(&mut waiting).is_ready());
+        drop(b);
+        assert!(peers.try_acquire().is_some());
+    }
+
+    #[tokio::test]
+    async fn torrent_limits_allow_a_block_at_low_rates_and_wake_on_change() {
+        let rates = Limits::new(LimitsConfig {
+            upload_bps: NonZeroU32::new(1024),
+            ..Default::default()
+        });
+        let block = NonZeroU32::new(16384).unwrap();
+        rates.prepare_for_upload(block).await.unwrap();
+        let wait = rates.prepare_for_upload(block);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        rates.set_upload_bps(None);
+        assert!(matches!(
+            futures::poll!(&mut wait),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
 }
