@@ -147,6 +147,7 @@ impl JsonSessionPersistenceStore {
             torrent_bytes: Default::default(),
             only_files: torrent.only_files().clone(),
             is_paused: torrent.is_paused(),
+            totals: torrent.transfer_totals(),
             output_folder: torrent.shared().options.output_folder.clone(),
         };
 
@@ -241,6 +242,34 @@ impl BitVFactory for JsonSessionPersistenceStore {
 
 #[async_trait]
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
+    async fn checkpoint(
+        &self,
+        snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
+    ) -> anyhow::Result<()> {
+        let mut dirty = false;
+        {
+            let mut db = self.db_content.write().await;
+            for &(id, hash, totals) in snapshots {
+                let Some(t) = db.torrents.get_mut(&id) else {
+                    continue;
+                };
+                if hash == t.info_hash
+                    && (totals.uploaded_bytes > t.totals.uploaded_bytes
+                        || totals.downloaded_bytes > t.totals.downloaded_bytes)
+                {
+                    t.totals.uploaded_bytes = t.totals.uploaded_bytes.max(totals.uploaded_bytes);
+                    t.totals.downloaded_bytes =
+                        t.totals.downloaded_bytes.max(totals.downloaded_bytes);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
     async fn next_id(&self) -> anyhow::Result<TorrentId> {
         Ok(self
             .db_content

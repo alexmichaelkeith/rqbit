@@ -344,6 +344,11 @@ pub struct AddTorrentOptions {
     /// This is used to restore the session from serialized state.
     pub preferred_id: Option<usize>,
 
+    /// Initial traffic counters from an embedding application or persistence.
+    /// Never accept counters from an HTTP or desktop add request.
+    #[serde(skip)]
+    pub initial_transfer_totals: crate::TransferTotals,
+
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
 
@@ -982,6 +987,23 @@ impl Session {
                 }
             }
 
+            if session.persistence.is_some() {
+                let weak = Arc::downgrade(&session);
+                spawn_with_cancel(
+                    debug_span!(parent: session.rs(), "transfer_checkpoints"),
+                    "transfer_checkpoints",
+                    session.cancellation_token.clone(),
+                    async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            let Some(session) = weak.upgrade() else {
+                                return Ok::<(), anyhow::Error>(());
+                            };
+                            session.checkpoint_transfers().await;
+                        }
+                    },
+                );
+            }
             session.start_speed_estimator_updater();
 
             Ok(session)
@@ -1147,6 +1169,20 @@ impl Session {
         self.root_span.as_ref().and_then(|s| s.id())
     }
 
+    async fn checkpoint_transfers(&self) {
+        let Some(store) = &self.persistence else {
+            return;
+        };
+        let snapshots = self.with_torrents(|torrents| {
+            torrents
+                .map(|(id, torrent)| (id, torrent.info_hash(), torrent.transfer_totals()))
+                .collect_vec()
+        });
+        if let Err(error) = store.checkpoint(&snapshots).await {
+            warn!(%error, "could not persist torrent transfer counters");
+        }
+    }
+
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
         let torrents = self
@@ -1163,6 +1199,7 @@ impl Session {
             }
         }))
         .await;
+        self.checkpoint_transfers().await;
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1439,7 +1476,10 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
-                transfers: Default::default(),
+                transfers: Arc::new(crate::torrent_state::Transfers {
+                    uploaded: opts.initial_transfer_totals.uploaded_bytes.into(),
+                    downloaded: opts.initial_transfer_totals.downloaded_bytes.into(),
+                }),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,

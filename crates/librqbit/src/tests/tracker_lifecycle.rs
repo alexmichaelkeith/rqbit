@@ -170,6 +170,8 @@ async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
     expect(&mut seen, "/backup", "started", 0, 3).await?;
     expect(&mut seen, "/backup", "completed", 3, 0).await?;
     assert_eq!(std::fs::read(destination.path().join("test"))?, b"abc");
+    assert_eq!(seed.transfer_totals().uploaded_bytes, 3);
+    assert_eq!(handle.transfer_totals().downloaded_bytes, 3);
     session.pause(&handle).await?;
     expect(&mut seen, "/backup", "stopped", 3, 0).await?;
     session.unpause(&handle).await?;
@@ -185,5 +187,77 @@ async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
     expect(&mut seen, "/backup", "stopped", 0, 0).await?;
     assert!(seen.is_empty());
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tracker_lifetime_counters_survive_pause_and_json_restart() -> anyhow::Result<()> {
+    use crate::{SessionPersistenceConfig, TransferTotals};
+    use std::sync::atomic::Ordering;
+
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let db = tempfile::tempdir()?;
+    let open = || {
+        Session::new_with_opts(
+            root.path().into(),
+            SessionOptions {
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(db.path().into()),
+                }),
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let torrent = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+            Some(AddTorrentOptions {
+                initial_transfer_totals: TransferTotals {
+                    uploaded_bytes: 17,
+                    downloaded_bytes: 42,
+                },
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("handle")?;
+    torrent.wait_until_initialized().await?;
+    torrent
+        .shared
+        .transfers
+        .uploaded
+        .fetch_add(10, Ordering::Relaxed);
+    session.pause(&torrent).await?;
+    assert_eq!(torrent.stats().all_time.uploaded_bytes, 27);
+    session.unpause(&torrent).await?;
+    torrent
+        .shared
+        .transfers
+        .downloaded
+        .fetch_add(2, Ordering::Relaxed);
+    let hash = torrent.info_hash();
+    session.stop().await;
+    drop(torrent);
+    drop(session);
+    let session = open().await?;
+    let restored = session.get(hash.into()).context("restore")?;
+    restored.wait_until_initialized().await?;
+    assert!(!restored.is_paused(), "shutdown changed desired state");
+    assert_eq!(
+        restored.transfer_totals(),
+        TransferTotals {
+            uploaded_bytes: 27,
+            downloaded_bytes: 44
+        }
+    );
+    let stats = restored.live().context("live")?.tracker_stats().get();
+    assert_eq!(stats.uploaded_bytes, 27);
+    assert_eq!(stats.downloaded_bytes, 44);
+    assert_eq!(stats.get_left_to_download_bytes(), 3);
+    session.stop().await;
     Ok(())
 }

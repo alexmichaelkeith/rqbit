@@ -113,7 +113,7 @@ pub use stream_connect::ConnectionOptions;
 pub use torrent_state::FileStream;
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PieceSnapshot, PieceState,
-    TorrentMetadata, TorrentStats, TorrentStatsState,
+    TorrentMetadata, TorrentStats, TorrentStatsState, TransferTotals,
 };
 pub use type_aliases::FileInfos;
 

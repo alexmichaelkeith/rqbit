@@ -240,6 +240,13 @@ impl ManagedTorrentShared {
     }
 }
 
+/// Payload traffic. Existing files and local verification do not contribute.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferTotals {
+    pub uploaded_bytes: u64,
+    pub downloaded_bytes: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Transfers {
     pub uploaded: std::sync::atomic::AtomicU64,
@@ -256,6 +263,14 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    /// Totals survive pause and resume. Session persistence also saves them across restarts.
+    pub fn transfer_totals(&self) -> TransferTotals {
+        TransferTotals {
+            uploaded_bytes: self.shared.transfers.uploaded.load(Ordering::Relaxed),
+            downloaded_bytes: self.shared.transfers.downloaded.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn id(&self) -> TorrentId {
         self.shared.id
     }
@@ -553,6 +568,7 @@ impl ManagedTorrent {
             error: None,
             progress_bytes: 0,
             uploaded_bytes: 0,
+            all_time: self.transfer_totals(),
             finished: false,
             live: None,
         };

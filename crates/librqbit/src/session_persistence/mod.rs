@@ -30,6 +30,8 @@ pub struct SerializedTorrent {
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
+    #[serde(default)]
+    totals: crate::TransferTotals,
 }
 
 impl SerializedTorrent {
@@ -51,6 +53,7 @@ impl SerializedTorrent {
 
         let opts = AddTorrentOptions {
             paused: self.is_paused,
+            initial_transfer_totals: self.totals,
             output_folder: Some(
                 self.output_folder
                     .to_str()
@@ -69,6 +72,12 @@ impl SerializedTorrent {
 // TODO: make this info_hash first, ID-second.
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
+    /// Update counters only. Shutdown pauses sockets without changing the
+    /// desired startup state and must not resurrect a removed torrent.
+    async fn checkpoint(
+        &self,
+        snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
+    ) -> anyhow::Result<()>;
     async fn next_id(&self) -> anyhow::Result<TorrentId>;
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()>;
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()>;
