@@ -52,10 +52,22 @@ impl StreamState {
     }
 }
 
+struct RequestQueue {
+    ordered: Arc<[ValidPieceIndex]>,
+    members: HashSet<ValidPieceIndex>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueueChange {
+    Unchanged,
+    Updated,
+    Reconnect,
+}
+
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
-    requested_pieces: RwLock<Option<Arc<[ValidPieceIndex]>>>,
+    requested_pieces: RwLock<Option<RequestQueue>>,
     pub(crate) new_pieces_notify: Notify,
     background_completion: AtomicBool,
 }
@@ -90,7 +102,12 @@ impl TorrentStreams {
         &'a self,
         lengths: &'a Lengths,
     ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
-        if let Some(pieces) = self.requested_pieces.read().clone() {
+        if let Some(pieces) = self
+            .requested_pieces
+            .read()
+            .as_ref()
+            .map(|q| q.ordered.clone())
+        {
             return itertools::Either::Left((0..pieces.len()).map(move |i| pieces[i]));
         }
         struct Interleave<I> {
@@ -121,38 +138,43 @@ impl TorrentStreams {
     }
 
     /// Ordering, deduplication and consumer lifetimes belong to the caller.
-    fn set_piece_request_queue(&self, pieces: Option<Vec<ValidPieceIndex>>) -> bool {
+    fn set_piece_request_queue(&self, pieces: Option<Vec<ValidPieceIndex>>) -> QueueChange {
         let mut current = self.requested_pieces.write();
-        if current.as_deref() == pieces.as_deref() {
-            return false;
+        if current.as_ref().map(|q| q.ordered.as_ref()) == pieces.as_deref() {
+            return QueueChange::Unchanged;
         }
-        let reconnect = pieces.as_ref().is_none_or(|pieces| {
-            let previous: HashSet<_> = current
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .collect();
-            pieces.iter().any(|piece| !previous.contains(piece))
+        let next = pieces.map(|pieces| RequestQueue {
+            members: pieces.iter().copied().collect(),
+            ordered: pieces.into(),
         });
-        *current = pieces.map(Arc::from);
+        let change = match (next.as_ref(), current.as_ref()) {
+            (Some(new), Some(old)) if new.members.is_subset(&old.members) => QueueChange::Updated,
+            (Some(new), None) if new.members.is_empty() => QueueChange::Updated,
+            _ => QueueChange::Reconnect,
+        };
+        *current = next;
         drop(current);
         self.new_pieces_notify.notify_waiters();
-        reconnect
+        change
     }
-    pub(super) fn has_pending_requests(&self, chunks: &crate::chunk_tracker::ChunkTracker) -> bool {
+
+    pub(super) fn pending_requests(
+        &self,
+        chunks: &crate::chunk_tracker::ChunkTracker,
+    ) -> Option<bool> {
         self.requested_pieces
             .read()
-            .as_deref()
-            .is_some_and(|pieces| pieces.iter().any(|p| !chunks.is_piece_have(*p)))
+            .as_ref()
+            .map(|q| q.ordered.iter().any(|p| !chunks.is_piece_have(*p)))
     }
 
     pub(crate) fn is_piece_requested(&self, piece: ValidPieceIndex) -> bool {
         self.requested_pieces
             .read()
-            .as_deref()
-            .is_some_and(|pieces| pieces.contains(&piece))
+            .as_ref()
+            .is_some_and(|q| q.members.contains(&piece))
     }
+
     pub(crate) fn background_completion_enabled(&self) -> bool {
         self.background_completion.load(Ordering::Relaxed)
     }
@@ -367,7 +389,7 @@ impl Drop for FileStream {
     fn drop(&mut self) {
         self.cancel_pending_read();
         self.streams.drop_stream(self.stream_id);
-        self.torrent.shared.refresh_activity();
+        self.torrent.stream_demand_changed();
     }
 }
 
@@ -482,8 +504,11 @@ impl ManagedTorrent {
                 Ok(())
             })??;
         }
-        if streams.set_piece_request_queue(pieces) {
-            self.shared.refresh_activity();
+        let change = streams.set_piece_request_queue(pieces);
+        if change != QueueChange::Unchanged {
+            self.stream_demand_changed();
+        }
+        if change == QueueChange::Reconnect {
             self.with_state(|state| {
                 if let crate::ManagedTorrentState::Live(l) = state {
                     l.reconnect_all_not_needed_peers();
@@ -518,6 +543,15 @@ impl ManagedTorrent {
             }
         }
         Ok(())
+    }
+
+    fn stream_demand_changed(&self) {
+        self.with_state(|state| {
+            if let crate::ManagedTorrentState::Live(live) = state {
+                live.refresh_seed_activity();
+            }
+        });
+        self.shared.refresh_activity();
     }
 
     fn maybe_reconnect_needed_peers_for_file(&self, file_id: usize) -> bool {
@@ -583,7 +617,7 @@ impl ManagedTorrent {
 
         s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         streams.new_pieces_notify.notify_waiters();
-        s.torrent.shared.refresh_activity();
+        s.torrent.stream_demand_changed();
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
         Ok(s)
@@ -707,7 +741,10 @@ mod demand_tests {
                 .map(|&i| lengths.validate_piece_index(i).unwrap())
                 .collect()
         };
-        assert!(streams.set_piece_request_queue(Some(pieces(&[50, 2, 51]))));
+        assert_eq!(
+            streams.set_piece_request_queue(Some(pieces(&[50, 2, 51]))),
+            QueueChange::Reconnect
+        );
         assert_eq!(
             streams
                 .iter_next_pieces(&lengths)
@@ -718,12 +755,24 @@ mod demand_tests {
         let wake = streams.new_pieces_notify.notified();
         tokio::pin!(wake);
         assert!(futures::poll!(wake.as_mut()).is_pending());
-        assert!(!streams.set_piece_request_queue(Some(pieces(&[50, 2, 51]))));
+        assert_eq!(
+            streams.set_piece_request_queue(Some(pieces(&[50, 2, 51]))),
+            QueueChange::Unchanged
+        );
         assert!(futures::poll!(wake.as_mut()).is_pending());
-        assert!(!streams.set_piece_request_queue(Some(pieces(&[2, 50, 51]))));
+        assert_eq!(
+            streams.set_piece_request_queue(Some(pieces(&[2, 50, 51]))),
+            QueueChange::Updated
+        );
         assert!(futures::poll!(wake.as_mut()).is_ready());
-        assert!(!streams.set_piece_request_queue(Some(Vec::new())));
+        assert_eq!(
+            streams.set_piece_request_queue(Some(Vec::new())),
+            QueueChange::Updated
+        );
         assert!(streams.iter_next_pieces(&lengths).next().is_none());
-        assert!(streams.set_piece_request_queue(None));
+        assert_eq!(
+            streams.set_piece_request_queue(None),
+            QueueChange::Reconnect
+        );
     }
 }

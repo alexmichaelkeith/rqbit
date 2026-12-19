@@ -656,8 +656,28 @@ async fn idle_readers_share_one_disk_slot_without_blocking_reads_or_another_torr
                 .await
                 .is_err()
         );
+        let mut two = [0; 2];
+        assert!(
+            timeout(Duration::from_millis(75), readers[1].read_exact(&mut two))
+                .await
+                .is_err()
+        );
+        assert!(
+            readers[0]
+                .seek(std::io::SeekFrom::End(i64::MAX))
+                .await
+                .is_err()
+        );
         readers[0].seek(std::io::SeekFrom::Start(1)).await?;
         drop(held);
+        // Complete a queued read while its consumer is idle. A stale permit
+        // must not block another task. Retry the read with a smaller buffer.
+        let check = timeout(Duration::from_secs(1), semaphore.clone().acquire_owned()).await??;
+        drop(check);
+        readers[1].read_exact(&mut byte).await?;
+        assert_eq!(byte, [b'a']);
+        readers[1].seek(std::io::SeekFrom::Start(0)).await?;
+
         for (index, reader) in readers.iter_mut().enumerate() {
             let mut bytes = vec![];
             reader.read_to_end(&mut bytes).await?;
@@ -675,6 +695,82 @@ async fn idle_readers_share_one_disk_slot_without_blocking_reads_or_another_torr
         Ok::<_, anyhow::Error>(())
     };
     timeout(Duration::from_secs(5), exercise).await??;
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_demand_excludes_missing_playback_bytes_from_seed_time_and_queue()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("pair"))?;
+    std::fs::write(dir.path().join("pair/a"), b"abc")?;
+    let (info, _) = super::tracker_lifecycle::v2_pair_info();
+    let bytes = [
+        b"d4:info".as_slice(),
+        info.as_slice(),
+        b"12:piece layersdee",
+    ]
+    .concat();
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(bytes),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                only_files: Some(vec![0]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("partial seed")?;
+    t.wait_until_initialized().await?;
+    assert!(t.stats().finished && t.seed_stats().active);
+    let pending = t
+        .with_metadata(|m| m.lengths().validate_piece_index(1))?
+        .unwrap();
+    t.set_piece_request_queue(Some(vec![pending]))?;
+    assert!(!t.seed_stats().active);
+    let elapsed = t.seed_stats().elapsed_ms;
+    session
+        .update_seed_limits(
+            &t,
+            crate::SeedLimits {
+                max_idle_seconds: std::num::NonZeroU64::new(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+    sleep(Duration::from_millis(1150)).await;
+    assert!(!t.is_paused());
+    assert_eq!(elapsed, t.seed_stats().elapsed_ms);
+    session.update_seed_limits(&t, Default::default()).await?;
+    t.set_piece_request_queue(Some(Vec::new()))?;
+    assert!(t.seed_stats().active);
+    let reader = t.clone().stream(2).await?;
+    assert!(
+        t.seed_stats().active,
+        "an explicit empty queue suppresses automatic lookahead"
+    );
+    t.set_piece_request_queue(None)?;
+    assert!(!t.seed_stats().active);
+    drop(reader);
+    assert!(t.seed_stats().active);
+    session.set_activity_limits(limits(0, 1));
+    t.set_piece_request_queue(Some(vec![pending]))?;
+    until(|| t.is_queued()).await;
+    // Removing the last priority also needs to wake the session balancer.
+    t.set_piece_request_queue(Some(Vec::new()))?;
+    until(|| t.live().is_some() && t.seed_stats().active).await;
     session.stop().await;
     Ok(())
 }

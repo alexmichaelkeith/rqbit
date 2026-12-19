@@ -246,7 +246,10 @@ impl TorrentStateLive {
         let up_speed_estimator = SpeedEstimator::default();
 
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
-        let selected_complete = paused.chunk_tracker.is_finished();
+        let selected_complete = paused.chunk_tracker.is_finished()
+            && !paused
+                .streams
+                .has_pending_activity(&paused.chunk_tracker, &paused.metadata.file_infos);
         let lengths = *paused.chunk_tracker.get_lengths();
 
         let file_priorities = {
@@ -946,7 +949,7 @@ impl TorrentStateLive {
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
-        self.selection_finished(hns.finished());
+        self.refresh_seed_activity();
         self.streams.new_pieces_notify.notify_waiters();
         if hns.finished() {
             if hns.selected_bytes > 0 {
@@ -977,10 +980,13 @@ impl TorrentStateLive {
     // We might have the torrent "finished" i.e. no selected files. But if someone is streaming files despite
     // them being selected, we aren't fully "finished".
     fn is_finished_and_no_active_streams(&self) -> bool {
-        self.is_finished()
-            && !self.has_active_streams_unfinished_files(
-                &self.lock_read("is_finished_and_dont_need_peers"),
-            )
+        let guard = self.lock_read("is_finished_and_dont_need_peers");
+        guard.get_chunks().is_ok_and(|chunks| chunks.is_finished())
+            && !self.has_active_streams_unfinished_files(&guard)
+    }
+
+    pub(super) fn refresh_seed_activity(&self) {
+        self.selection_finished(self.is_finished_and_no_active_streams());
     }
 
     fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
@@ -1020,14 +1026,15 @@ impl TorrentStateLive {
             if chunks.get_hns().selected_bytes > 0 {
                 self.shared.schedule_move();
             }
-            self.selection_finished(true);
+            let pending = self.has_active_streams_unfinished_files(locked);
+            self.selection_finished(!pending);
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
             }
             self.finished_notify.notify_waiters();
 
-            if !self.has_active_streams_unfinished_files(locked) {
+            if !pending {
                 // prevent deadlocks.
                 drop(g);
                 // There is not point being connected to peers that have all the torrent, when

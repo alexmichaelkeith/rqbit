@@ -221,7 +221,7 @@ impl TorrentStateLive {
             self.choker_wakeup.notified().await;
             while !self.choker.lock().interested.is_empty() {
                 tokio::time::sleep(RECHOKE).await;
-                let seeding = self.is_finished();
+                let seeding = self.stats.selected_complete.load(Ordering::Acquire);
                 self.choker.lock().reevaluate(Instant::now(), seeding);
             }
         }

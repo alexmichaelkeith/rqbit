@@ -193,9 +193,11 @@ impl ManagedTorrent {
 
 impl TorrentStreams {
     pub(super) fn has_pending_activity(&self, chunks: &ChunkTracker, files: &FileInfos) -> bool {
-        self.has_pending_requests(chunks)
-            || self
-                .streamed_file_ids()
+        // An explicit queue replaces native reader lookahead, including
+        // Some(empty). An idle viewer must not hold a download slot.
+        self.pending_requests(chunks).unwrap_or_else(|| {
+            self.streamed_file_ids()
                 .any(|id| !chunks.is_file_finished(&files[id]))
+        })
     }
 }
