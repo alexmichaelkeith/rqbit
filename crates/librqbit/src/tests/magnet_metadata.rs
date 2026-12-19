@@ -27,7 +27,7 @@ async fn start_lookup_peer(listener: TcpListener) -> anyhow::Result<tokio::net::
     socket.read_exact(&mut body).await?;
     assert!(body.starts_with(&[20, 0]));
     let extension = b"\x14\x00d1:md11:ut_metadatai9ee13:metadata_sizei1ee";
-    socket.write_u32(extension.len() as u32).await?;
+    socket.write_u32(u32::try_from(extension.len())?).await?;
     socket.write_all(extension).await?;
     let size = socket.read_u32().await?;
     ensure!(size < 4096, "unexpected request");
@@ -111,7 +111,7 @@ async fn magnet_metadata_reject_and_keepalives_release_only_slot_for_large_v2_pe
         let mut reject = start_lookup_peer(first).await?;
         let mut body = b"\x14\x00d8:msg_typei2e5:piecei0ee".to_vec();
         body[1] = peer_binary_protocol::MY_EXTENDED_UT_METADATA;
-        reject.write_u32(body.len() as u32).await?;
+        reject.write_u32(u32::try_from(body.len())?).await?;
         reject.write_all(&body).await?;
         // The next connection needs the slot before the first read timeout.
         let mut idle = timeout(Duration::from_secs(1), start_lookup_peer(second)).await??;

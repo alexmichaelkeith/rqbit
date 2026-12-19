@@ -188,7 +188,7 @@ fn encode(
         let mut padding = 0;
         while remaining > 0 {
             let mut digest = hybrid.then(Sha1::new);
-            let mut piece = u64::from(size).min(remaining) as u32;
+            let mut piece = u32::try_from(u64::from(size).min(remaining))?;
             if index < last && hybrid {
                 padding = size - piece;
             }

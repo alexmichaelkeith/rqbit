@@ -114,17 +114,17 @@ async fn expect(socket: &mut TcpStream, id: u8, offset: usize) -> anyhow::Result
         .await
         .context("request or cancellation missing")??;
     assert_eq!(&frame[..9], &[0, 0, 0, 13, id, 0, 0, 0, 0]);
-    assert_eq!(frame[9..13], (offset as u32).to_be_bytes());
+    assert_eq!(frame[9..13], u32::try_from(offset)?.to_be_bytes());
     let len = if offset == 0 { BLOCK } else { TAIL.len() };
-    assert_eq!(frame[13..], (len as u32).to_be_bytes());
+    assert_eq!(frame[13..], u32::try_from(len)?.to_be_bytes());
     Ok(())
 }
 
 async fn send(socket: &mut TcpStream, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
     let mut frame = Vec::with_capacity(bytes.len() + 13);
-    frame.extend((bytes.len() as u32 + 9).to_be_bytes());
+    frame.extend(u32::try_from(bytes.len() + 9)?.to_be_bytes());
     frame.extend([7, 0, 0, 0, 0]);
-    frame.extend((offset as u32).to_be_bytes());
+    frame.extend(u32::try_from(offset)?.to_be_bytes());
     frame.extend(bytes);
     socket.write_all(&frame).await?;
     Ok(())

@@ -35,7 +35,8 @@ impl Default for Traffic {
 impl Traffic {
     pub(crate) fn record(&mut self, received: u64, sent: u64) {
         let second = self.start.elapsed().as_secs();
-        let bucket = &mut self.samples[(second % SECONDS as u64) as usize];
+        let slot = usize::try_from(second % SECONDS as u64).expect("sample slot fits in usize");
+        let bucket = &mut self.samples[slot];
         if bucket.second != second {
             *bucket = Bucket {
                 second,
@@ -52,10 +53,10 @@ impl Traffic {
 
     pub(crate) fn rates(&self, elapsed: Duration) -> (u64, u64) {
         let first = elapsed.as_secs().saturating_sub(SECONDS as u64 - 1);
-        let millis = elapsed
-            .saturating_sub(Duration::from_secs(first))
-            .as_millis()
-            .max(1000) as u64;
+        let window = elapsed.saturating_sub(Duration::from_secs(first));
+        let millis = u64::try_from(window.as_millis())
+            .expect("five-second sample fits in millis")
+            .max(1000);
         let mut downloaded = 0;
         let mut uploaded = 0;
         for sample in self.samples.iter().filter(|sample| sample.second >= first) {

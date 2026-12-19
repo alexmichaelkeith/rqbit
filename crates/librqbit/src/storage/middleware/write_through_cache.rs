@@ -368,7 +368,7 @@ mod tests {
 
     fn fixture() -> anyhow::Result<WriteThroughCacheStorage<Disk>> {
         let file = tempfile::tempfile()?;
-        file.pwrite_all(0, &vec![b'.'; lengths().total_length() as usize])?;
+        file.pwrite_all(0, &vec![b'.'; usize::try_from(lengths().total_length())?])?;
         Ok(WriteThroughCacheStorage {
             lru: RwLock::new(new_cache(u64::from(PIECE_LEN), &lengths())),
             lengths: lengths(),

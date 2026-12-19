@@ -68,7 +68,8 @@ impl ConfiguredRate {
             }
             // At the minimum rate a single wait cannot exceed one block
             // in seconds. Recheck on wake so timer granularity never adds debt.
-            let wait_ns = (cost - bucket.credit).div_ceil(rate) as u64;
+            let wait_ns = u64::try_from((cost - bucket.credit).div_ceil(rate))
+                .expect("block wait fits in nanoseconds");
             tokio::time::sleep_until(now + Duration::from_nanos(wait_ns)).await;
         }
     }

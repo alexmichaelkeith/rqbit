@@ -394,7 +394,7 @@ mod tests {
             else {
                 panic!("expected metadata request")
             };
-            assert_eq!(id, expected as u32);
+            assert_eq!(id, u32::try_from(expected)?);
         }
         assert!(rx.is_empty());
         let hash = Id20::new([0; 20]);
