@@ -5,6 +5,8 @@
 mod double_buf;
 pub mod extended;
 pub mod hashes;
+#[cfg(feature = "mse")]
+pub mod mse;
 
 use std::hint::unreachable_unchecked;
 

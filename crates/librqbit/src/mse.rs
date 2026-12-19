@@ -7,10 +7,9 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use crypto_bigint::{Encoding, U256, U768, impl_modulus, modular::ConstMontyForm};
 use librqbit_core::Id20;
+use peer_binary_protocol::mse::{Cipher, Exchange, SendBuffer};
 use rand::{Rng, RngExt};
-use rc4::{KeyInit, Rc4, StreamCipher, consts::U20};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -55,21 +54,12 @@ pub enum MseError {
 }
 
 type Result<T> = std::result::Result<T, MseError>;
-type Cipher = Rc4<U20>;
 type Transport = (BoxAsyncReadVectored, BoxAsyncWrite);
 
 const MAX_PAD: usize = 512;
 const PLAIN: u32 = 1;
 const ENCRYPTED: u32 = 2;
 const PREFIX: &[u8; 20] = b"\x13BitTorrent protocol";
-
-const PRIME: &str = concat!(
-    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74",
-    "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437",
-    "4FE1356D6D51C245E485B576625E7EC6F44C42E9A63A36210000000000090563",
-);
-impl_modulus!(Modulus, U768, PRIME);
-type Group = ConstMontyForm<Modulus, { U768::LIMBS }>;
 
 fn digest(parts: &[&[u8]]) -> [u8; 20] {
     let mut sha = Sha1::new();
@@ -85,9 +75,7 @@ pub(crate) fn lookup_key(hash: Id20) -> [u8; 20] {
 
 fn stream(label: &[u8], secret: &[u8], hash: Id20) -> Cipher {
     let key = digest(&[label, secret, &hash.0]);
-    let mut cipher = Cipher::new((&key).into());
-    cipher.apply_keystream(&mut [0; 1024]);
-    cipher
+    Cipher::new(key)
 }
 
 fn xor(a: [u8; 20], b: [u8; 20]) -> [u8; 20] {
@@ -112,30 +100,17 @@ async fn exchange(
         remote[..20].copy_from_slice(&prefix);
         read.read_exact(&mut remote[20..]).await?;
     }
-    let private = U256::from_be_bytes(rand::random());
-    let public = spawner
-        .block_in_place_with_semaphore(|| {
-            Group::new(&U768::from(2u8))
-                .pow(&private)
-                .retrieve()
-                .to_be_bytes()
-        })
-        .await;
+    let (exchange, public) = spawner.block_in_place_with_semaphore(Exchange::start).await;
     let mut packet = public.to_vec();
     packet.extend(padding());
     write.write_all(&packet).await?;
     if incoming_prefix.is_none() {
         read.read_exact(&mut remote).await?;
     }
-    let remote = U768::from_be_bytes(remote);
-    if remote <= U768::ONE || remote >= U768::from_be_hex(PRIME).wrapping_sub(&U768::ONE) {
-        return Err(MseError::PublicKey);
-    }
-    Ok(spawner
-        .block_in_place_with_semaphore(|| {
-            Group::new(&remote).pow(&private).retrieve().to_be_bytes()
-        })
-        .await)
+    spawner
+        .block_in_place_with_semaphore(|| exchange.finish(remote))
+        .await
+        .ok_or(MseError::PublicKey)
 }
 
 // Bounded sliding window. Read exactly through the marker, leaving the
@@ -280,10 +255,7 @@ fn encrypted(
         Box::new(Decrypt { read, rx }.into_vectored_compat()),
         Box::new(Encrypt {
             write,
-            tx,
-            key_stream: vec![0; 16384],
-            scratch: vec![0; 16384],
-            pos: 16384,
+            tx: SendBuffer::new(tx),
         }),
     )
 }
@@ -309,10 +281,7 @@ impl AsyncRead for Decrypt {
 
 struct Encrypt {
     write: BoxAsyncWrite,
-    tx: Cipher,
-    key_stream: Vec<u8>,
-    scratch: Vec<u8>,
-    pos: usize,
+    tx: SendBuffer,
 }
 
 impl AsyncWrite for Encrypt {
@@ -322,23 +291,9 @@ impl AsyncWrite for Encrypt {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.pos == this.key_stream.len() {
-            this.key_stream.fill(0);
-            this.tx.apply_keystream(&mut this.key_stream);
-            this.pos = 0;
-        }
-        // Advance only by the amount actually accepted by the socket. Pending,
-        // short writes and cancellation must never desynchronize the cipher.
-        let n = buf.len().min(this.key_stream.len() - this.pos);
-        for ((out, b), key) in this.scratch[..n]
-            .iter_mut()
-            .zip(buf)
-            .zip(&this.key_stream[this.pos..])
-        {
-            *out = b ^ key;
-        }
-        let n = ready!(Pin::new(&mut this.write).poll_write(cx, &this.scratch[..n]))?;
-        this.pos += n;
+        let encrypted = this.tx.prepare(buf);
+        let n = ready!(Pin::new(&mut this.write).poll_write(cx, encrypted))?;
+        this.tx.advance(n);
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

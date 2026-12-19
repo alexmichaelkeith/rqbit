@@ -56,11 +56,9 @@ buffers.workspace = true
 librqbit-core.workspace = true
 librqbit-lsd.workspace = true
 clone_to_owned.workspace = true
-peer_binary_protocol.workspace = true
+peer_binary_protocol = { workspace = true, features = ["mse"] }
 sha1w.workspace = true
 # Peer-wire MSE uses only RustCrypto, independent of the HTTP TLS choice.
-crypto-bigint = { version = "0.6.1", default-features = false }
-rc4 = "0.1"
 sha1 = "0.11"
 dht.workspace = true
 librqbit-upnp.workspace = true

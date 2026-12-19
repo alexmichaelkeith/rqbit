@@ -9,7 +9,13 @@ repository = "https://github.com/ikatson/rqbit"
 readme = "README.md"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+mse = ["dep:crypto-bigint", "dep:rand", "dep:rc4"]
+
 [dependencies]
+crypto-bigint = { version = "0.6.1", default-features = false, optional = true }
+rc4 = { version = "0.1", optional = true }
+rand = { workspace = true, optional = true }
 serde.workspace = true
 serde_derive.workspace = true
 byteorder.workspace = true
