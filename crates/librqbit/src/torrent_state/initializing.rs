@@ -33,6 +33,7 @@ pub struct TorrentStateInitializing {
     pub(crate) checked_bytes: AtomicU64,
     pause_requested: AtomicBool,
     check_running: AtomicBool,
+    pub(super) streams: Arc<super::streaming::TorrentStreams>,
     previously_errored: bool,
 }
 
@@ -52,6 +53,7 @@ impl TorrentStateInitializing {
             checked_bytes: AtomicU64::new(0),
             pause_requested: AtomicBool::new(false),
             check_running: AtomicBool::new(false),
+            streams: Arc::new(Default::default()),
             previously_errored,
         }
     }
@@ -337,7 +339,7 @@ impl TorrentStateInitializing {
             metadata: self.metadata.clone(),
             files: self.files.take()?,
             chunk_tracker,
-            streams: Arc::new(Default::default()),
+            streams: self.streams.clone(),
         };
         Ok(paused)
     }

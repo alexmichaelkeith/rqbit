@@ -1267,3 +1267,63 @@ async fn partial_seed_announces_paused_with_nonzero_left_even_on_refresh() -> an
     server.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_recheck_reopens_replaced_paths_and_preserves_pause_and_traffic() -> anyhow::Result<()>
+{
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("test");
+    std::fs::write(&file, b"abc")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let totals = crate::TransferTotals {
+        uploaded_bytes: 71,
+        downloaded_bytes: 24,
+    };
+    let h = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                initial_transfer_totals: totals,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("live")?;
+    timeout(Duration::from_secs(5), h.wait_until_completed()).await??;
+    let piece = h
+        .with_metadata(|m| m.lengths().validate_piece_index(0))?
+        .unwrap();
+    h.set_piece_request_queue(Some(vec![piece]))?;
+    h.set_background_completion(false)?;
+    let wrong = dir.path().join("wrong");
+    std::fs::write(&wrong, b"bad")?;
+    std::fs::rename(wrong, &file)?;
+    h.force_recheck().await?;
+    timeout(Duration::from_secs(5), h.wait_until_initialized()).await??;
+    assert_eq!(h.stats().progress_bytes, 0);
+    assert!(!h.is_paused());
+    let live = h.live().context("live after verification")?;
+    assert!(!live.streams.background_completion_enabled());
+    let lengths = h.with_metadata(|m| *m.lengths())?;
+    assert_eq!(live.streams.iter_next_pieces(&lengths).next(), Some(piece));
+    drop(live);
+    session.pause(&h).await?;
+    std::fs::write(&file, b"abc")?;
+    h.force_recheck().await?;
+    timeout(Duration::from_secs(5), h.wait_until_initialized()).await??;
+    assert!(h.is_paused());
+    assert!(h.stats().finished);
+    assert_eq!(h.transfer_totals(), totals);
+    session.stop().await;
+    Ok(())
+}

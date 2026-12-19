@@ -634,6 +634,46 @@ impl ManagedTorrent {
         _start(self, start_paused, session, Some(g), cancellation_token)
     }
 
+    /// Discard saved verification state and schedule a complete check. This
+    /// preserves the handle, file selection, limits and transfer accounting.
+    pub async fn force_recheck(self: &Arc<Self>) -> std::result::Result<(), RecheckError> {
+        let was_paused = self.with_state(|state| match state {
+            ManagedTorrentState::Live(_) => Ok(false),
+            ManagedTorrentState::Paused(_) => Ok(true),
+            _ => Err(RecheckError::Busy),
+        })?;
+        if !was_paused {
+            self.pause().await.map_err(RecheckError::Pause)?;
+        }
+        self.shared
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                let mut g = self.locked.write();
+                let ManagedTorrentState::Paused(paused) = &g.state else {
+                    return Err(RecheckError::Busy);
+                };
+                let files = paused
+                    .files
+                    .reopen_for_recheck(&paused.metadata)
+                    .map_err(RecheckError::Storage)?;
+                let mut init = TorrentStateInitializing::new(
+                    self.shared.clone(),
+                    paused.metadata.clone(),
+                    g.only_files.clone(),
+                    files,
+                    true,
+                );
+                init.streams = paused.streams.clone();
+                self.shared.verified_resume.lock().take();
+                self.shared.resumed_clean.store(false, Ordering::Release);
+                g.state = ManagedTorrentState::Initializing(Arc::new(init));
+                self.state_change_notify.notify_waiters();
+                Ok::<_, RecheckError>(())
+            })
+            .await?;
+        self.start(was_paused).map_err(RecheckError::Start)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.locked.read().paused
     }
@@ -914,4 +954,16 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
             }
         },
     );
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum RecheckError {
+    #[error("A recheck requires a live or paused torrent")]
+    Busy,
+    #[error("Could not pause the torrent")]
+    Pause(#[source] anyhow::Error),
+    #[error("Could not reopen the payload")]
+    Storage(#[source] anyhow::Error),
+    #[error("Could not schedule the integrity check")]
+    Start(#[source] anyhow::Error),
 }

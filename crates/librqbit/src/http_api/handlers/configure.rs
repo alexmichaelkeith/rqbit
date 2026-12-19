@@ -87,3 +87,25 @@ pub async fn h_reannounce(
     }
     Ok((axum::http::StatusCode::ACCEPTED, Json(EmptyJsonResponse {})))
 }
+
+pub async fn h_force_recheck(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    use axum::http::StatusCode;
+    state
+        .api
+        .mgr_handle(id)?
+        .force_recheck()
+        .await
+        .map_err(|err| match err {
+            crate::RecheckError::Busy => {
+                (StatusCode::CONFLICT, "Wait for initialization to finish")
+            }
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not start the integrity check",
+            ),
+        })?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(EmptyJsonResponse {})))
+}

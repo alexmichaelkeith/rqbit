@@ -175,6 +175,15 @@ pub trait TorrentStorage: Send + Sync {
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
 
+    /// Reopen at the current paths for an explicit verification pass. Memory
+    /// and custom stores can reuse their contents through the normal transfer.
+    fn reopen_for_recheck(
+        &self,
+        _metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        self.take()
+    }
+
     /// Callback called every time a piece has completed and has been validated.
     /// Default implementation does nothing, but can be override in trait implementations.
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
@@ -210,6 +219,13 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         (**self).take()
+    }
+
+    fn reopen_for_recheck(
+        &self,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        (**self).reopen_for_recheck(metadata)
     }
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {

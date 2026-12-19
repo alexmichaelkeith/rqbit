@@ -132,6 +132,28 @@ impl TorrentStorage for FilesystemStorage {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> anyhow::Result<()> {
+        self.open_payload(metadata, shared.options.allow_overwrite)
+    }
+
+    fn reopen_for_recheck(
+        &self,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        let mut reopened = Self {
+            opened_files: Default::default(),
+            output_folder: self.output_folder.clone(),
+        };
+        reopened.open_payload(metadata, true)?;
+        Ok(Box::new(reopened))
+    }
+}
+
+impl FilesystemStorage {
+    fn open_payload(
+        &mut self,
+        metadata: &TorrentMetadata,
+        allow_overwrite: bool,
+    ) -> anyhow::Result<()> {
         let mut files = Vec::<OpenedFile>::new();
         for file_details in metadata.file_infos.iter() {
             let mut full_path = self.output_folder.clone();
@@ -143,7 +165,7 @@ impl TorrentStorage for FilesystemStorage {
                 continue;
             };
             std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
-            let f = if shared.options.allow_overwrite {
+            let f = if allow_overwrite {
                 OpenOptions::new()
                     .create(true)
                     .truncate(false)

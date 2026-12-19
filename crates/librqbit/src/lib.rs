@@ -112,7 +112,7 @@ pub use stream_connect::ConnectionOptions;
 ///     Ok(bytes)
 /// }
 /// ```
-pub use torrent_state::FileStream;
+pub use torrent_state::{FileStream, RecheckError};
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PieceSnapshot, PieceState,
     TorrentMetadata, TorrentStats, TorrentStatsState, TransferTotals,
