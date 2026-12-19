@@ -281,18 +281,21 @@ impl ChunkTracker {
         self.have.as_slice()[id.get() as usize]
     }
 
+    /// A disconnect or choke releases a reservation, not the blocks that
+    /// already reached disk. Only a failed hash should discard those blocks.
+    pub(crate) fn requeue_incomplete(&mut self, index: ValidPieceIndex) {
+        let id = index.get_usize();
+        if !self.have.as_slice()[id] {
+            self.queue_pieces.set(id, self.selected[id]);
+        }
+    }
+
     pub fn mark_piece_broken_if_not_have(&mut self, index: ValidPieceIndex) {
-        if self
-            .have
-            .as_slice()
-            .get(index.get() as usize)
-            .map(|r| *r)
-            .unwrap_or_default()
-        {
+        if self.is_piece_have(index) {
             return;
         }
         debug!("marking piece={} as broken", index);
-        self.queue_pieces.set(index.get() as usize, true);
+        self.requeue_incomplete(index);
         if let Some(s) = self
             .chunk_status
             .as_mut()

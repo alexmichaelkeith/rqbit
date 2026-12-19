@@ -72,7 +72,7 @@ use librqbit_core::{
     speed_estimator::SpeedEstimator,
     torrent_metainfo::ValidatedTorrentMetaV1Info,
 };
-use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use peer_binary_protocol::{
     Handshake, Message, Piece, Request,
     extended::{
@@ -537,7 +537,7 @@ impl TorrentStateLive {
             incoming: true,
             on_bitfield_notify: Default::default(),
             traffic: Default::default(),
-            flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
+            request_window: self.max_request_window().into(),
             state: self.clone(),
             tx,
             counters,
@@ -608,11 +608,12 @@ impl TorrentStateLive {
             incoming: false,
             on_bitfield_notify: Default::default(),
             traffic: Default::default(),
-            flow_control: Mutex::new(PeerFlowControl::new(if addr == web_seed::SEED {
+            request_window: (if addr == web_seed::SEED {
                 1
             } else {
                 state.max_request_window()
-            })),
+            })
+            .into(),
             state: state.clone(),
             tx,
             counters,
@@ -1175,31 +1176,10 @@ impl TorrentStateLive {
 
 const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
-struct PeerFlowControl {
-    i_am_choked: bool,
-    request_window: usize,
-}
-
-impl PeerFlowControl {
-    fn new(max_request_window: usize) -> Self {
-        Self {
-            i_am_choked: true,
-            request_window: max_request_window,
-        }
-    }
-}
-
-// All peer state that would never be used by other actors should pe put here.
-// This state tracks a live peer.
 struct PeerHandler {
     state: Arc<TorrentStateLive>,
     counters: Arc<AtomicPeerCounters>,
-    // Semantically, we don't need a lock here, as this is only requested from
-    // one future (requester + manage_peer).
-    //
-    // However as PeerConnectionHandler takes &self everywhere, we need shared mutability.
-    // RefCell would do, but tokio is unhappy when we use it.
-    flow_control: Mutex<PeerFlowControl>,
+    request_window: std::sync::atomic::AtomicUsize,
 
     // This is used to unpause chunk requester once the bitfield
     // is received.
@@ -1402,13 +1382,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             && reqq > 0
         {
             let request_window = reqq.min(self.state.max_request_window());
-            let mut flow = self.lock_flow_control("update request window");
-            if flow.request_window != request_window {
+            if self.request_window.swap(request_window, Ordering::Relaxed) != request_window {
                 debug!(
                     reqq,
                     request_window, "updated peer request window from extended handshake"
                 );
-                flow.request_window = request_window;
                 self.notify_request_slots_changed();
             }
         }
@@ -1670,15 +1648,10 @@ impl PeerHandler {
         Ok(())
     }
 
-    /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
+    /// Acquire a priority, ordinary, endgame or slow-peer assignment.
     ///
     /// Returns the piece index to download, or None if no pieces are available.
     fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
-        if self.is_choked() {
-            debug!("we are choked, can't acquire piece");
-            return Ok(None);
-        }
-
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -1686,6 +1659,9 @@ impl PeerHandler {
             .state
             .peers
             .with_live_mut(self.addr, "acquire_next_piece", |live| {
+                if self.is_choked() {
+                    return Ok(None);
+                }
                 let mut g = self.state.lock_write("acquire_next_piece");
 
                 let bf = &live.bitfield;
@@ -2022,11 +1998,12 @@ impl PeerHandler {
                     .with_live_mut(handle, "add chunk request", |live| {
                         // Recheck after rate limiting. A duplicate may have
                         // finished or the assignment may have changed.
-                        if !self
-                            .state
-                            .lock_read("still need chunk")
-                            .get_pieces()
-                            .is_ok_and(|pieces| pieces.wants_chunk(handle, &chunk))
+                        if self.is_choked()
+                            || !self
+                                .state
+                                .lock_read("still need chunk")
+                                .get_pieces()
+                                .is_ok_and(|pieces| pieces.wants_chunk(handle, &chunk))
                         {
                             return None;
                         }
@@ -2066,9 +2043,23 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
-        self.traffic.lock().peer_choking = true;
-        self.lock_flow_control("i_am_choked = true").i_am_choked = true;
-        self.notify_request_slots_changed();
+        if std::mem::replace(&mut self.traffic.lock().peer_choking, true) {
+            return;
+        }
+        let released = self
+            .state
+            .peers
+            .with_live_mut(self.addr, "release choked peer", |live| {
+                let had_pending = live.on_choke();
+                let mut g = self.state.lock_write("requeue on choke");
+                let released = g
+                    .get_pieces_mut()
+                    .is_ok_and(|pieces| pieces.release_pieces_owned_by(self.addr) > 0);
+                had_pending || released
+            });
+        if released == Some(true) {
+            self.state.streams.new_pieces_notify.notify_waiters();
+        }
     }
 
     fn update_peer_interest(&self, interested: bool) {
@@ -2092,7 +2083,6 @@ impl PeerHandler {
     fn on_i_am_unchoked(&self) {
         self.traffic.lock().peer_choking = false;
         trace!("we are unchoked");
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
         self.notify_request_slots_changed();
     }
 
@@ -2144,10 +2134,8 @@ impl PeerHandler {
             .transfers
             .downloaded
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
-        if !should_process {
-            return Ok(());
-        }
-
+        // Late endgame blocks are still network traffic. Count the same
+        // payload in per-peer, torrent and session totals, but verify it once.
         // This one is used to calculate download speed.
         self.state
             .stats
@@ -2159,6 +2147,10 @@ impl PeerHandler {
             .counters
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
+
+        if !should_process {
+            return Ok(());
+        }
 
         fn write_to_disk(
             state: &TorrentStateLive,
@@ -2378,7 +2370,7 @@ impl PeerHandler {
     }
 
     fn is_choked(&self) -> bool {
-        self.lock_flow_control("is_choked").i_am_choked
+        self.traffic.lock().peer_choking
     }
 
     fn requested_inflight_count(&self) -> Option<usize> {
@@ -2388,24 +2380,11 @@ impl PeerHandler {
     }
 
     fn can_send_request(&self) -> bool {
-        let (i_am_choked, request_window) = {
-            let flow = self.lock_flow_control("can_send_request");
-            (flow.i_am_choked, flow.request_window)
-        };
-
-        if i_am_choked {
+        if self.is_choked() {
             return false;
         }
-
         self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
-    }
-
-    fn lock_flow_control(
-        &self,
-        reason: &'static str,
-    ) -> TimedExistence<MutexGuard<'_, PeerFlowControl>> {
-        TimedExistence::new(timeit(reason, || self.flow_control.lock()), reason)
+            .is_some_and(|n| n < self.request_window.load(Ordering::Relaxed))
     }
 
     fn request_slots_changed(&self) -> Option<Arc<Notify>> {

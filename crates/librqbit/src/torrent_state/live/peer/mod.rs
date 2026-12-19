@@ -372,12 +372,29 @@ impl LivePeerState {
                     begin: chunk.offset,
                     length: chunk.size,
                 })));
-            if self.canceled.len() >= 512 {
-                self.canceled.pop_front();
-            }
-            self.canceled.push_back(*chunk);
+            self.remember_cancel(*chunk);
             self.request_slots_changed.notify_waiters();
         }
+    }
+
+    fn remember_cancel(&mut self, chunk: ChunkInfo) {
+        if self.canceled.len() >= 512 {
+            self.canceled.pop_front();
+        }
+        self.canceled.push_back(chunk);
+    }
+
+    /// Without the fast extension a choke implicitly drops pending requests.
+    /// The sender may already have written data before seeing the choke.
+    pub fn on_choke(&mut self) -> bool {
+        if self.inflight_requests.is_empty() {
+            return false;
+        }
+        for chunk in std::mem::take(&mut self.inflight_requests) {
+            self.remember_cancel(chunk);
+        }
+        self.request_slots_changed.notify_waiters();
+        true
     }
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {

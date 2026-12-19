@@ -396,35 +396,28 @@ impl PieceTracker {
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
-    /// Release all pieces owned by a peer (on peer death).
-    ///
-    /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
-    /// Returns the number of pieces released.
+    /// Release reservations on a choke or disconnect. A racing peer keeps
+    /// its assignment. Other incomplete pieces retain their written blocks.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
-        for entry in self.inflight.values_mut() {
+        let before = self.inflight.len();
+        self.inflight.retain(|piece, entry| {
             if entry.duplicate == Some(peer) {
                 entry.duplicate = None;
-            } else if entry.peer == peer
-                && let Some(replacement) = entry.duplicate.take()
-            {
-                entry.peer = replacement;
+            } else if entry.peer == peer {
+                if let Some(replacement) = entry.duplicate.take() {
+                    entry.peer = replacement;
+                } else {
+                    self.chunks.requeue_incomplete(*piece);
+                    return false;
+                }
             }
-        }
-        // Collect pieces to release (can't modify while iterating)
-        let pieces_to_release: Vec<_> = self
-            .inflight
-            .iter()
-            .filter(|(_, info)| info.peer == peer)
-            .map(|(p, _)| *p)
-            .collect();
-
-        let count = pieces_to_release.len();
-        for piece in pieces_to_release {
-            self.inflight.remove(&piece);
+            true
+        });
+        let released = before - self.inflight.len();
+        if released > 0 {
             self.rarity = None;
-            self.chunks.mark_piece_broken_if_not_have(piece);
         }
-        count
+        released
     }
 
     // === QUERIES ===
