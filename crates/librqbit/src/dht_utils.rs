@@ -33,7 +33,8 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     peer_id: Id20,
     info_hash: Id20,
     expected_v2: Option<librqbit_core::Id32>,
-    initial_addrs: Vec<SocketAddr>,
+    peer_limit: usize,
+    spawner: BlockingSpawner,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
@@ -42,41 +43,33 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     let mut seen = HashSet::<SocketAddr>::new();
     let mut addrs = addrs_stream;
 
-    let semaphore = tokio::sync::Semaphore::new(128);
+    debug_assert!(peer_limit > 0);
 
     let read_info_guarded = |addr| {
-        let semaphore = &semaphore;
         let connector = connector.clone();
+        let spawner = spawner.clone();
         let client_name_and_version = client_name_and_version.clone();
         async move {
-            let token = semaphore.acquire().await?;
-            let ret = peer_info_reader::read_metainfo_from_peer(
+            peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,
                 info_hash,
                 expected_v2,
                 peer_connection_options,
-                // This shouldn't be called anyway as we aren't reading/writing to disk, so it's
-                // ok not to use a shared one.
-                BlockingSpawner::new(1),
+                spawner,
                 connector,
                 client_name_and_version,
             )
             .instrument(debug_span!("read_metainfo_from_peer", ?addr))
             .await
-            .with_context(|| format!("error reading metainfo from {addr}"));
-            drop(token);
-            ret
+            .with_context(|| format!("error reading metainfo from {addr}"))
         }
     };
 
     let mut unordered = FuturesUnordered::new();
 
-    for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
-    }
-
+    // Backpressure the discovery stream instead of allocating a pending
+    // future and cloning connection state for every peer in a large result.
     let mut addrs_completed = false;
 
     loop {
@@ -95,7 +88,7 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
                 }
             }
 
-            next_addr = addrs.next(), if !addrs_completed => {
+            next_addr = addrs.next(), if !addrs_completed && unordered.len() < peer_limit => {
                 match next_addr {
                     Some(addr) => {
                         if seen.insert(addr) {
@@ -146,7 +139,8 @@ mod tests {
             peer_id,
             info_hash,
             None,
-            Vec::new(),
+            128,
+            crate::spawn_utils::BlockingSpawner::new(1),
             peer_rx,
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),

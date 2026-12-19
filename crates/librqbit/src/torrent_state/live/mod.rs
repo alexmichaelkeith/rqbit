@@ -717,11 +717,6 @@ impl TorrentStateLive {
                 .upgrade()
                 .ok_or(Error::SessionDestroyed)?;
 
-            if session.ipv4_only && addr.is_ipv6() {
-                debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
-                continue;
-            }
-
             if addr == web_seed::SEED && !state.shared.web_seeds.is_empty() {
                 let permit = state.shared.peer_limit.acquire().await;
                 state.spawn(
@@ -731,32 +726,9 @@ impl TorrentStateLive {
                 );
                 continue;
             }
-            if addr.port() == 0 {
-                debug!(?addr, "skipping peer with port 0");
-                continue;
-            }
-
-            if session.blocklist.has(addr.ip()) {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the blacklist)");
-                continue;
-            }
-
-            if session
-                .allowlist
-                .as_ref()
-                .is_some_and(|l| !l.has(addr.ip()))
-            {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                debug!(?addr, "blocked outgoing connection (by the allowlist)");
+            if !session.peer_endpoint_allowed(addr, false) {
+                debug!(?addr, "peer address not permitted");
+                state.peers.mark_peer_not_needed(addr);
                 continue;
             }
 

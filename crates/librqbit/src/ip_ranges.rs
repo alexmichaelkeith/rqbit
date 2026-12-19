@@ -73,6 +73,7 @@ impl IpRanges {
             .get(parsed_url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("error fetching list")?;
         if !response.status().is_success() {
             anyhow::bail!("error fetching list: HTTP {}", response.status());
@@ -141,7 +142,11 @@ impl IpRanges {
     pub fn has(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(a) => self.v4.t.query_point(a).next().is_some(),
-            IpAddr::V6(a) => self.v6.t.query_point(a).next().is_some(),
+            IpAddr::V6(a) => {
+                self.v6.t.query_point(a).next().is_some()
+                    || a.to_ipv4_mapped()
+                        .is_some_and(|v4| self.v4.t.query_point(v4).next().is_some())
+            }
         }
     }
 }

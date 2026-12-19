@@ -1014,10 +1014,10 @@ impl Session {
             );
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
-                info!(url = blocklist_url, "loading p2p blocklist");
+                info!("loading p2p blocklist");
                 let bl = IpRanges::load_from_url(&reqwest_client, &blocklist_url)
                     .await
-                    .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
+                    .context("error reading peer blocklist")?;
                 info!(len = bl.len(), "loaded blocklist");
                 bl
             } else {
@@ -1025,10 +1025,10 @@ impl Session {
             };
 
             let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
-                info!(url = allowlist_url, "loading p2p allowlist");
+                info!("loading p2p allowlist");
                 let al = IpRanges::load_from_url(&reqwest_client, &allowlist_url)
                     .await
-                    .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
+                    .context("error reading peer allowlist")?;
                 info!(len = al.len(), "loaded allowlist");
                 Some(al)
             } else {
@@ -1220,6 +1220,29 @@ impl Session {
         .boxed()
     }
 
+    /// Apply the same address policy to payload, metadata and inbound peers.
+    /// IPv4-mapped IPv6 addresses must also match IPv4 rules.
+    pub(crate) fn peer_endpoint_allowed(&self, addr: SocketAddr, incoming: bool) -> bool {
+        let ip = addr.ip();
+        if addr.port() == 0
+            || ip.to_canonical().is_unspecified()
+            || (self.ipv4_only && ip.is_ipv6())
+        {
+            return false;
+        }
+        if !self.blocklist.has(ip) && self.allowlist.as_ref().is_none_or(|list| list.has(ip)) {
+            return true;
+        }
+        let counters = &self.stats.counters;
+        let blocked = if incoming {
+            &counters.blocked_incoming
+        } else {
+            &counters.blocked_outgoing
+        };
+        blocked.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
     async fn check_incoming_connection(
         self: Arc<Self>,
         addr: SocketAddr,
@@ -1232,20 +1255,8 @@ impl Session {
             .read_write_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        let incoming_ip = addr.ip();
-        if self.blocklist.has(incoming_ip) {
-            self.stats
-                .counters
-                .blocked_incoming
-                .fetch_add(1, Ordering::Relaxed);
-            bail!("Incoming ip {incoming_ip} is in blocklist");
-        }
-        if self.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
-            self.stats
-                .counters
-                .blocked_incoming
-                .fetch_add(1, Ordering::Relaxed);
-            bail!("Incoming ip {incoming_ip} is not in allowlist");
+        if !self.peer_endpoint_allowed(addr, true) {
+            bail!("incoming peer address is not permitted");
         }
 
         let ((mut reader, writer), negotiated, encrypted) = tokio::time::timeout(
@@ -1663,11 +1674,17 @@ impl Session {
                 if opts.tracker_only_metadata {
                     opts.initial_peers = None;
                 }
+                let peer_limit = opts.peer_limit.or(self.peer_limit).unwrap_or(128).min(128);
+                if peer_limit == 0 {
+                    bail!("metadata lookup requires an available peer slot");
+                }
                 let (peer_rx, monitor) = self.magnet_peers(info_hash, tiers.clone(), &opts);
                 let peer_rx = peer_rx.context("no permitted way to resolve magnet metadata")?;
-                let resolved = self
-                    .resolve_magnet(info_hash, expected_v2, peer_rx, &trackers, opts.peer_opts)
-                    .await;
+                let resolved = tokio::select! {
+                    biased;
+                    _ = self.cancellation_token.cancelled() => Err(anyhow::anyhow!("session stopped during metadata lookup")),
+                    result = self.resolve_magnet(info_hash, expected_v2,peer_rx,&trackers,opts.peer_opts,peer_limit) => result,
+                };
                 // Retire our temporary registration before the live handle's
                 // started event. A late stop could unregister the download.
                 if let Some(monitor) = monitor {
@@ -2264,13 +2281,17 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        peer_limit: usize,
     ) -> anyhow::Result<ResolveMagnetResult> {
+        let filtered =
+            peer_rx.filter(|addr| std::future::ready(self.peer_endpoint_allowed(*addr, false)));
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
             expected_v2,
-            Default::default(),
-            peer_rx,
+            peer_limit,
+            self.spawner.clone(),
+            filtered,
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),

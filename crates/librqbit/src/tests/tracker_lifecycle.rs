@@ -2446,3 +2446,131 @@ async fn magnet_tracker_only_respects_tiers_and_retires_lookup_before_live_annou
     server.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_metadata_honors_address_rules_before_connecting() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir()?;
+    let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (_, hash) = v2_pair_info();
+    let uri = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash.0));
+    for block in [true, false] {
+        let list = dir.path().join("addresses");
+        std::fs::write(
+            &list,
+            if block {
+                "blocked:127.0.0.1-127.0.0.1\n"
+            } else {
+                "only:127.0.0.2-127.0.0.2\n"
+            },
+        )?;
+        let url = Url::from_file_path(&list).unwrap().to_string();
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                disable_trackers: true,
+                blocklist_url: block.then_some(url.clone()),
+                allowlist_url: (!block).then_some(url),
+                listen: Some(ListenerOptions {
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    mode: crate::ListenerMode::TcpOnly,
+                    ..Default::default()
+                }),
+                ..isolated()
+            },
+        )
+        .await?;
+        let plain = trap.local_addr()?;
+        let mapped =
+            std::net::SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), plain.port());
+        let result = timeout(
+            Duration::from_secs(2),
+            session.add_torrent(
+                AddTorrent::from_url(uri.clone()),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![plain, mapped]),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await?;
+        assert!(result.is_err());
+        assert_eq!(
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert!(
+            timeout(Duration::from_millis(100), trap.accept())
+                .await
+                .is_err()
+        );
+
+        let _incoming = tokio::net::TcpStream::connect(session.listen_addr().unwrap()).await?;
+        timeout(Duration::from_secs(2), async {
+            while session
+                .stats
+                .counters
+                .blocked_incoming
+                .load(Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        session.stop().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_metadata_obeys_peer_cap_and_stops_with_session() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let next = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (_, hash) = v2_pair_info();
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            encryption: crate::EncryptionPolicy::Off,
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let lookup = |cap| {
+        session.add_torrent(
+            AddTorrent::from_url(format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash.0))),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![
+                    first.local_addr().unwrap(),
+                    next.local_addr().unwrap(),
+                ]),
+                peer_limit: Some(cap),
+                ..Default::default()
+            }),
+        )
+    };
+    assert!(timeout(Duration::from_secs(1), lookup(0)).await?.is_err());
+    let mut job = lookup(1);
+    let socket = tokio::select! {
+        res=timeout(Duration::from_secs(3),first.accept()) => res??.0,
+        _=&mut job => anyhow::bail!("lookup ended before first peer"),
+    };
+    tokio::select! {
+        res=timeout(Duration::from_millis(200),next.accept()) => assert!(res.is_err()),
+        _=&mut job => anyhow::bail!("lookup ended while first peer active"),
+    }
+    drop(socket);
+    let _next_socket = tokio::select! {
+        res=timeout(Duration::from_secs(3),next.accept()) => res??.0,
+        _=&mut job => anyhow::bail!("lookup ended before second peer"),
+    };
+    session.stop().await;
+    assert!(timeout(Duration::from_secs(1), job).await?.is_err());
+    Ok(())
+}
