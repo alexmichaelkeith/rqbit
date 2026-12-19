@@ -79,9 +79,9 @@ pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
 pub type TorrentId = usize;
 
-struct ParsedTorrentFile {
-    meta: TorrentMetaV1Owned,
-    v2: Option<Arc<librqbit_core::v2::V2Layout>>,
+pub(crate) struct ParsedTorrentFile {
+    pub(crate) meta: TorrentMetaV1Owned,
+    pub(crate) v2: Option<Arc<librqbit_core::v2::V2Layout>>,
     torrent_bytes: Bytes,
 }
 
@@ -102,7 +102,7 @@ impl TorrentMetadata {
     }
 }
 
-fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
+pub(crate) fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
     // Avoid building a second object tree for legacy torrents.
     if bytes.windows(15).any(|s| s == b"12:meta version")
         || bytes.windows(11).any(|s| s == b"9:file tree")
@@ -2172,6 +2172,17 @@ impl Session {
         path: &Path,
         opts: CreateTorrentOptions<'_>,
     ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
+        self.create_and_serve_torrent_with_format(path, opts, None)
+            .await
+    }
+
+    /// None preserves the original creation API. Select V2 or Hybrid for BEP 52.
+    pub async fn create_and_serve_torrent_with_format(
+        self: &Arc<Self>,
+        path: &Path,
+        opts: CreateTorrentOptions<'_>,
+        format: Option<crate::TorrentFormat>,
+    ) -> Result<(CreateTorrentResult, ManagedTorrentHandle), ApiError> {
         if !path.exists() {
             return Err(ApiError::from((
                 StatusCode::BAD_REQUEST,
@@ -2179,9 +2190,16 @@ impl Session {
             )));
         }
 
-        let torrent = create_torrent(path, opts, &self.spawner)
-            .await
-            .with_status(StatusCode::BAD_REQUEST)?;
+        let mut renamed_files = std::collections::BTreeMap::new();
+        if path.is_file() && opts.name.is_some() {
+            let original = path.file_name().context("missing source filename")?;
+            renamed_files.insert(0, PathBuf::from(original));
+        }
+        let torrent = match format {
+            Some(format) => crate::create_torrent_v2(path, opts, format, &self.spawner).await,
+            None => create_torrent(path, opts, &self.spawner).await,
+        }
+        .with_status(StatusCode::BAD_REQUEST)?;
 
         let bytes = torrent.as_bytes()?;
 
@@ -2191,6 +2209,7 @@ impl Session {
                 Some(AddTorrentOptions {
                     paused: false,
                     overwrite: true,
+                    renamed_files,
                     output_folder: Some(
                         torrent
                             .output_folder

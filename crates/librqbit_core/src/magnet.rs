@@ -31,6 +31,18 @@ impl Magnet {
         self.select_only.clone()
     }
 
+    /// A pure v2 magnet carries only the full SHA-256 identity. A hybrid
+    /// additionally carries the compatible SHA-1 info hash.
+    pub fn from_id32(id32: Id32, hybrid_id: Option<Id20>, trackers: Vec<String>) -> Self {
+        Self {
+            id20: hybrid_id,
+            id32: Some(id32),
+            trackers,
+            name: None,
+            select_only: None,
+        }
+    }
+
     pub fn from_id20(id20: Id20, trackers: Vec<String>, select_only: Option<Vec<usize>>) -> Self {
         Self {
             id20: Some(id20),
@@ -165,7 +177,11 @@ impl std::fmt::Display for Magnet {
         }
         for tracker in self.trackers.iter() {
             write_ampersand(f)?;
-            write!(f, "tr={tracker}")?;
+            write!(
+                f,
+                "tr={}",
+                url::form_urlencoded::byte_serialize(tracker.as_bytes()).collect::<String>()
+            )?;
         }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()

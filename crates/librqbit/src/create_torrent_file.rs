@@ -1,3 +1,6 @@
+mod v2;
+pub use v2::{TorrentFormat, create_torrent_v2};
+
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{BufWriter, Read};
@@ -97,6 +100,8 @@ async fn create_torrent_raw<'a>(
         .piece_length
         .unwrap_or_else(|| choose_piece_length(&input_files));
 
+    anyhow::ensure!(piece_length != 0, "piece length must be positive");
+
     // Calculate hashes etc.
     const READ_SIZE: u32 = 8192; // todo: twea
     let mut read_buf = vec![0; READ_SIZE as usize];
@@ -154,7 +159,7 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
@@ -182,9 +187,27 @@ async fn create_torrent_raw<'a>(
 pub struct CreateTorrentResult {
     pub meta: TorrentMetaV1Owned,
     pub output_folder: PathBuf,
+    // The storage projection in meta cannot reproduce a v2 info dictionary.
+    encoded_v2: Option<(librqbit_core::Id32, Bytes)>,
 }
 
 impl CreateTorrentResult {
+    fn from_v2(bytes: Bytes, output_folder: PathBuf) -> anyhow::Result<Self> {
+        let parsed = crate::session::torrent_from_bytes(bytes.clone())?;
+        let hash = parsed.v2.context("missing v2 layout")?.info_hash;
+        parsed.meta.info.data.clone().validate()?;
+        Ok(Self {
+            meta: parsed.meta,
+            output_folder,
+            encoded_v2: Some((hash, bytes)),
+        })
+    }
+
+    pub fn v2_info_hash(&self) -> Option<librqbit_core::Id32> {
+        self.encoded_v2.as_ref().map(|(hash, _)| *hash)
+    }
+
+    /// Storage projection. Use as_bytes() to export the original metainfo.
     pub fn as_info(&self) -> &TorrentMetaV1Owned {
         &self.meta
     }
@@ -199,10 +222,20 @@ impl CreateTorrentResult {
             .iter_announce()
             .map(|i| std::str::from_utf8(i.as_ref()).unwrap().to_owned())
             .collect();
-        Magnet::from_id20(self.info_hash(), trackers, None)
+        match self.v2_info_hash() {
+            Some(hash) => Magnet::from_id32(
+                hash,
+                (!self.meta.info.data.pieces.0.is_empty()).then_some(self.info_hash()),
+                trackers,
+            ),
+            None => Magnet::from_id20(self.info_hash(), trackers, None),
+        }
     }
 
     pub fn as_bytes(&self) -> anyhow::Result<Bytes> {
+        if let Some((_, bytes)) = &self.encoded_v2 {
+            return Ok(bytes.clone());
+        }
         let mut b = Vec::new();
         bencode_serialize_to_writer(&self.meta, &mut b).context("error serializing torrent")?;
         Ok(b.into())
@@ -238,6 +271,7 @@ pub async fn create_torrent<'a>(
             info_hash,
         },
         output_folder: res.output_folder,
+        encoded_v2: None,
     })
 }
 

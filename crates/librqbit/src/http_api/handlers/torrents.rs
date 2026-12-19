@@ -368,6 +368,7 @@ enum CreateTorrentOutput {
 
 #[derive(Default, Deserialize, Debug)]
 pub struct HttpCreateTorrentOptions {
+    format: Option<crate::TorrentFormat>,
     #[serde(default)]
     output: CreateTorrentOutput,
     #[serde(default)]
@@ -402,7 +403,7 @@ pub async fn h_create_torrent(
     let (torrent, handle) = state
         .api
         .session()
-        .create_and_serve_torrent(path, create_opts)
+        .create_and_serve_torrent_with_format(path, create_opts, opts.format)
         .await?;
 
     let mut headers = HeaderMap::new();
@@ -413,10 +414,16 @@ pub async fn h_create_torrent(
         headers.insert("torrent-info-hash", v);
     }
 
+    if let Some(hash) = torrent.v2_info_hash() {
+        headers.insert(
+            "torrent-v2-info-hash",
+            HeaderValue::from_str(&hash.as_string()).expect("hex hash"),
+        );
+    }
     match opts.output {
         CreateTorrentOutput::Magnet => {
             let magnet = torrent.as_magnet();
-            Ok(magnet.to_string().into_response())
+            Ok((headers, magnet.to_string()).into_response())
         }
         CreateTorrentOutput::Torrent => {
             let name = torrent

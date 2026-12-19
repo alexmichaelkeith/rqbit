@@ -447,8 +447,18 @@ struct CompletionsOpts {
     shell: Shell,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ShareFormat {
+    V2,
+    Hybrid,
+}
+
 #[derive(Parser)]
 struct ShareOpts {
+    /// Create a BEP 52 torrent, optionally compatible with older clients.
+    #[arg(long, value_enum)]
+    format: Option<ShareFormat>,
+
     /// The path to create and share a torrent from
     path: String,
 
@@ -1022,13 +1032,17 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             .await?;
 
             let (create_result, _) = session
-                .create_and_serve_torrent(
+                .create_and_serve_torrent_with_format(
                     &path,
                     CreateTorrentOptions {
                         name: share_opts.name.as_deref(),
                         trackers,
                         ..Default::default()
                     },
+                    share_opts.format.map(|format| match format {
+                        ShareFormat::V2 => librqbit::TorrentFormat::V2,
+                        ShareFormat::Hybrid => librqbit::TorrentFormat::Hybrid,
+                    }),
                 )
                 .await
                 .context("error creating and sharing torrent")?;

@@ -367,6 +367,69 @@ impl TorrentMetaV2 {
     }
 }
 
+/// Compute BEP 52 file roots in one pass. Only the current piece's leaves
+/// and the piece layer grow in memory, never the entire file contents.
+pub struct FileHasher {
+    blocks: usize,
+    leaves: Vec<Hash>,
+    pieces: Vec<Hash>,
+    short: bool,
+}
+
+impl FileHasher {
+    pub fn new(piece_length: u32) -> Result<Self> {
+        if piece_length < BLOCK_SIZE || !piece_length.is_power_of_two() {
+            return Err(Error::V2InvalidPieceLength(piece_length));
+        }
+        Ok(Self {
+            blocks: (piece_length / BLOCK_SIZE) as usize,
+            leaves: Vec::new(),
+            pieces: Vec::new(),
+            short: false,
+        })
+    }
+
+    /// Supply 16 KiB blocks in order. Only the final block can be short.
+    pub fn push_block(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.short || bytes.is_empty() || bytes.len() > BLOCK_SIZE as usize {
+            return Err(Error::V2InvalidTorrent);
+        }
+        self.short = bytes.len() < BLOCK_SIZE as usize;
+        let mut sha = Sha256::new();
+        sha.update(bytes);
+        self.leaves.push(sha.finish());
+        if self.leaves.len() == self.blocks {
+            self.pieces
+                .push(root(std::mem::take(&mut self.leaves), self.blocks, [0; 32]));
+        }
+        Ok(())
+    }
+
+    /// Empty files have no root. Files fitting one piece have no piece layer.
+    pub fn finish(mut self) -> Option<(Hash, Vec<u8>)> {
+        if !self.leaves.is_empty() {
+            let width = if self.pieces.is_empty() {
+                self.leaves.len().next_power_of_two()
+            } else {
+                self.blocks
+            };
+            self.pieces.push(root(self.leaves, width, [0; 32]));
+        }
+        match self.pieces.len() {
+            0 => None,
+            1 => Some((self.pieces[0], Vec::new())),
+            count => {
+                let mut pad = [0; 32];
+                for _ in 0..self.blocks.trailing_zeros() {
+                    pad = parent(&pad, &pad);
+                }
+                let layer = self.pieces.concat();
+                Some((root(self.pieces, count.next_power_of_two(), pad), layer))
+            }
+        }
+    }
+}
+
 /// Stream a piece without buffering its contents or hashing implicit gaps.
 pub struct PieceVerifier {
     expected: Piece,
@@ -545,6 +608,35 @@ mod tests {
 
     // Five leaf blocks, the last incomplete. Three 32KiB pieces need
     // padding at two different tree levels.
+    #[test]
+    fn v2_creator_handles_short_last_block_and_unbalanced_piece_layer() {
+        let mut h = FileHasher::new(2 * BLOCK_SIZE).unwrap();
+        let data = [1; BLOCK_SIZE as usize];
+        let a = hash(&data);
+        let b = hash(b"z");
+        for _ in 0..4 {
+            h.push_block(&data).unwrap();
+        }
+        h.push_block(b"z").unwrap();
+        assert!(h.push_block(b"bad").is_err());
+        let (file_root, layer) = h.finish().unwrap();
+        let full = parent(&a, &a);
+        let tail = parent(&b, &[0; 32]);
+        let pad = parent(&[0; 32], &[0; 32]);
+        assert_eq!(layer, [full, full, tail].concat());
+        assert_eq!(
+            file_root,
+            parent(&parent(&full, &full), &parent(&tail, &pad))
+        );
+        let mut empty = FileHasher::new(4 * BLOCK_SIZE).unwrap();
+        assert!(empty.push_block(&[]).is_err());
+        assert_eq!(empty.finish(), None);
+        let mut one = FileHasher::new(4 * BLOCK_SIZE).unwrap();
+        one.push_block(b"z").unwrap();
+        assert_eq!(one.finish(), Some((b, Vec::new())));
+        assert!(FileHasher::new(3 * BLOCK_SIZE).is_err());
+    }
+
     fn layered() -> (Vec<u8>, Vec<u8>) {
         let data: Vec<_> = (0..65541usize).map(|i| (i % 253) as u8).collect();
         let mut leaves: Vec<_> = data.chunks(16384).map(hash).collect();
