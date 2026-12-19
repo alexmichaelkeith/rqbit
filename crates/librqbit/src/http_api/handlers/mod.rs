@@ -62,6 +62,8 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
             "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
             "GET /torrents/{id_or_infohash}/file_priorities":"List file priorities",
             "POST /torrents/{id_or_infohash}/file_priorities":"Replace file priorities in metadata order",
+            "GET /torrents/activity_limits":"Get the number of allowed active downloads and seeds",
+            "POST /torrents/activity_limits":"Set the number of allowed active downloads and seeds",
             "GET /torrents/{id_or_infohash}/limits": "Get the torrent's peer and transfer limits",
             "POST /torrents/{id_or_infohash}/limits": "Set the torrent's peer limit and transfer rates in bytes per second",
             "POST /torrents/{id_or_infohash}/reannounce":"Request a fresh tracker announce",
@@ -121,11 +123,19 @@ pub fn make_api_router(state: ApiState) -> Router {
             "/torrents/{id}/limits",
             get(configure::h_get_torrent_limits),
         )
+        .route(
+            "/torrents/activity_limits",
+            get(configure::h_get_activity_limits),
+        )
         .route("/torrents/limits", get(configure::h_get_session_ratelimits));
 
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route(
+                "/torrents/activity_limits",
+                post(configure::h_set_activity_limits),
+            )
             .route(
                 "/torrents/{id}/tracker_tiers",
                 post(configure::h_replace_trackers),

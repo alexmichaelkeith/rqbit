@@ -164,3 +164,15 @@ pub async fn h_replace_trackers(
         })?;
     Ok(Json(EmptyJsonResponse {}))
 }
+
+pub async fn h_get_activity_limits(State(state): State<ApiState>) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.session().activity_limits()))
+}
+
+pub async fn h_set_activity_limits(
+    State(state): State<ApiState>,
+    Json(limits): Json<crate::ActivityLimits>,
+) -> Result<impl IntoResponse> {
+    state.api.session().set_activity_limits(limits);
+    Ok(Json(limits))
+}

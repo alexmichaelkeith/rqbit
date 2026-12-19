@@ -99,6 +99,7 @@ pub use session::{
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::ConnectionOptions;
+pub use torrent_state::activity::ActivityLimits;
 /// The native asynchronous reader returned by [`ManagedTorrent::stream`].
 ///
 /// Embedders can name this type when wrapping or storing readers:

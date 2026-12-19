@@ -75,6 +75,9 @@ pub struct TorrentStats {
     // the `initializing` variant.
     #[serde(flatten)]
     pub state: TorrentStatsState,
+    /// Paused by the scheduler and eligible for automatic activation.
+    #[serde(default)]
+    pub queued: bool,
     pub file_progress: Vec<u64>,
     pub error: Option<String>,
     pub progress_bytes: u64,
@@ -150,6 +153,7 @@ mod tests {
     fn sample(state: TorrentStatsState) -> TorrentStats {
         TorrentStats {
             state,
+            queued: false,
             file_progress: vec![],
             error: None,
             progress_bytes: 10,

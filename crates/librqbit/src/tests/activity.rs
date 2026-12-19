@@ -1,0 +1,177 @@
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context;
+use tokio::time::{sleep, timeout};
+
+use super::tracker_lifecycle::{isolated, metainfo};
+use crate::{
+    ActivityLimits, AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+};
+
+fn fixture(name: &str) -> Vec<u8> {
+    assert_eq!(name.len(), 4);
+    let mut bytes = metainfo("http://127.0.0.1:1");
+    for _ in 0..2 {
+        let pos = bytes.windows(4).position(|w| w == b"test").unwrap();
+        bytes[pos..pos + 4].copy_from_slice(name.as_bytes());
+    }
+    bytes
+}
+
+async fn add(session: &Arc<Session>, name: &str) -> anyhow::Result<Arc<ManagedTorrent>> {
+    let torrent = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture(name)),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("new torrent")?;
+    timeout(Duration::from_secs(4), torrent.wait_until_initialized()).await??;
+    Ok(torrent)
+}
+
+async fn until(condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(4), async {
+        while !condition() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queue did not converge");
+}
+
+fn limits(downloads: usize, seeds: usize) -> ActivityLimits {
+    ActivityLimits {
+        max_downloads: Some(downloads),
+        max_seeds: Some(seeds),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_queue_separates_seeds_respects_pause_and_prioritizes_streams()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    for name in ["done", "seed"] {
+        std::fs::write(dir.path().join(name), b"abc")?;
+    }
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            activity_limits: limits(1, 1),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let a = add(&session, "one1").await?;
+    let b = add(&session, "two2").await?;
+    let c = add(&session, "done").await?;
+    let d = add(&session, "seed").await?;
+    until(|| a.live().is_some() && b.is_queued() && c.live().is_some() && d.is_queued()).await;
+    assert!(b.stats().queued && d.stats().finished);
+    assert!(!b.is_paused());
+    timeout(Duration::from_secs(1), d.wait_until_completed()).await??;
+    let first = b
+        .with_metadata(|m| m.lengths().validate_piece_index(0))?
+        .unwrap();
+    b.set_piece_request_queue(Some(vec![first]))?;
+    until(|| b.live().is_some() && a.is_queued()).await;
+    b.set_piece_request_queue(None)?;
+    until(|| a.live().is_some() && b.is_queued()).await;
+    let stream = b.clone().stream(0).await?;
+    until(|| b.live().is_some() && a.is_queued()).await;
+    drop(stream);
+    until(|| a.live().is_some() && b.is_queued()).await;
+    session.pause(&b).await?;
+    session.pause(&a).await?;
+    session.delete(c.id().into(), false).await?;
+    until(|| d.live().is_some()).await;
+    assert!(a.is_paused() && b.is_paused() && !b.is_queued());
+    session.unpause(&b).await?;
+    until(|| b.live().is_some()).await;
+    session.set_activity_limits(limits(0, 0));
+    until(|| b.is_queued() && d.is_queued()).await;
+    session.set_activity_limits(Default::default());
+    until(|| b.live().is_some() && d.live().is_some()).await;
+    assert!(a.is_paused());
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_waiter_follows_recheck_and_zero_seed_limit() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            activity_limits: limits(1, 0),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let a = add(&session, "wait").await?;
+    let b = add(&session, "next").await?;
+    until(|| a.live().is_some() && b.is_queued()).await;
+    let waiting = a.wait_until_completed();
+    tokio::pin!(waiting);
+    assert!(
+        timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    session.set_activity_limits(limits(0, 0));
+    until(|| a.is_queued()).await;
+    std::fs::write(dir.path().join("wait"), b"abc")?;
+    a.force_recheck().await?;
+    timeout(Duration::from_secs(4), waiting).await??;
+    assert!(a.is_queued() && a.stats().finished && !a.is_paused());
+    session.set_activity_limits(limits(1, 0));
+    until(|| b.live().is_some()).await;
+    assert!(a.is_queued());
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_queue_restart_distinguishes_user_pause_from_admission() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let open = || {
+        Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                activity_limits: limits(0, 0),
+                disable_trackers: true,
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let a = add(&session, "auto").await?;
+    let b = add(&session, "user").await?;
+    assert!(a.is_queued() && b.is_queued());
+    session.pause(&b).await?;
+    let (first, second) = (a.id(), b.id());
+    session.stop().await;
+    drop((a, b, session));
+    let session = open().await?;
+    let a = session.get(first.into()).context("auto")?;
+    let b = session.get(second.into()).context("user")?;
+    until(|| a.is_queued() && b.is_paused()).await;
+    session.set_activity_limits(Default::default());
+    until(|| a.live().is_some()).await;
+    assert!(b.is_paused() && !b.is_queued() && b.live().is_none());
+    session.stop().await;
+    Ok(())
+}

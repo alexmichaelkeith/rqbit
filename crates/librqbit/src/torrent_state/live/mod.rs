@@ -881,10 +881,10 @@ impl TorrentStateLive {
     }
 
     pub async fn wait_until_completed(&self) {
-        if self.is_finished() {
-            return;
+        let notified = self.finished_notify.notified();
+        if !self.is_finished() {
+            notified.await;
         }
-        self.finished_notify.notified().await;
     }
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -939,6 +939,9 @@ impl TorrentStateLive {
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
         self.selection_finished(hns.finished());
+        if hns.finished() {
+            self.finished_notify.notify_waiters();
+        }
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }
@@ -956,8 +959,7 @@ impl TorrentStateLive {
             Err(_) => return false,
         };
         self.streams
-            .streamed_file_ids()
-            .any(|file_id| !chunks.is_file_finished(&self.metadata.file_infos[file_id]))
+            .has_pending_activity(chunks, &self.metadata.file_infos)
     }
 
     // We might have the torrent "finished" i.e. no selected files. But if someone is streaming files despite
@@ -999,6 +1001,9 @@ impl TorrentStateLive {
         }
 
         let chunks = locked.get_chunks()?;
+        if chunks.is_finished() || self.streams.is_piece_requested(id) {
+            self.shared.refresh_activity();
+        }
         if chunks.is_finished() {
             self.selection_finished(true);
             if chunks.get_selected_pieces()[id.get_usize()] {

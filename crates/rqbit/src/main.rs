@@ -160,6 +160,14 @@ struct Opts {
     #[arg(long = "peer-limit", env = "RQBIT_PEER_LIMIT")]
     peer_limit: Option<usize>,
 
+    /// Number of active downloads. Omit for unlimited, zero to queue all.
+    #[arg(long)]
+    max_active_downloads: Option<usize>,
+
+    /// Number of active seeds. Omit for unlimited, zero to queue all.
+    #[arg(long)]
+    max_active_seeds: Option<usize>,
+
     /// How many threads to spawn for the executor.
     #[arg(short = 't', long, env = "RQBIT_RUNTIME_WORKER_THREADS")]
     worker_threads: Option<usize>,
@@ -719,6 +727,10 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         disable_trackers: opts.disable_trackers,
         trackers,
         peer_limit: opts.peer_limit,
+        activity_limits: librqbit::ActivityLimits {
+            max_downloads: opts.max_active_downloads,
+            max_seeds: opts.max_active_seeds,
+        },
         runtime_worker_threads: Some(opts.max_blocking_threads as usize),
         ipv4_only: opts.ipv4_only,
         client_name_and_version: None,

@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 pub mod initializing;
 pub mod live;
 pub mod paused;
@@ -521,17 +522,27 @@ impl ManagedTorrent {
 
         self.state_change_notify.notify_waiters();
 
+        self.shared.refresh_activity();
         g.state = ManagedTorrentState::Error(error)
     }
 
     /// start_paused: if set, the torrent will initialize (check file integrity), but will not start
     pub(crate) fn start(self: &Arc<Self>, start_paused: bool) -> anyhow::Result<()> {
+        self.start_internal(start_paused, false)
+    }
+
+    fn start_from_queue(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.start_internal(false, true)
+    }
+
+    fn start_internal(self: &Arc<Self>, start_paused: bool, admitted: bool) -> anyhow::Result<()> {
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
             start_paused: bool,
             session: Arc<Session>,
             g: Option<parking_lot::RwLockWriteGuard<'a, ManagedTorrentLocked>>,
             token: CancellationToken,
+            admitted: bool,
         ) -> anyhow::Result<()> {
             let mut g = g.unwrap_or_else(|| t.locked.write());
 
@@ -578,7 +589,7 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
-                                    _start(&t, g.paused, session, Some(g), token)
+                                    _start(&t, g.paused, session, Some(g), token, false)
                                 }
                                 Err(err) => {
                                     if init.is_pause_requested() {
@@ -598,7 +609,12 @@ impl ManagedTorrent {
                     Ok(())
                 }
                 ManagedTorrentState::Paused(_) => {
-                    if start_paused {
+                    if start_paused || session.activity.closing() {
+                        return Ok(());
+                    }
+                    if !admitted && session.activity.enabled() {
+                        session.activity.refresh();
+                        t.state_change_notify.notify_waiters();
                         return Ok(());
                     }
                     let paused = g.state.take().assert_paused();
@@ -628,7 +644,7 @@ impl ManagedTorrent {
                     t.state_change_notify.notify_waiters();
 
                     // Recurse.
-                    _start(t, start_paused, session, Some(g), token)
+                    _start(t, start_paused, session, Some(g), token, false)
                 }
                 ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
             }
@@ -640,21 +656,36 @@ impl ManagedTorrent {
             .upgrade()
             .context("session is dead, cannot start torrent")?;
         let mut g = self.locked.write();
+        // The user can pause or remove an entry while the queue is awaiting
+        // tracker responses. A stale admission must never undo that decision.
+        if admitted && (g.paused || !matches!(&g.state, ManagedTorrentState::Paused(_))) {
+            return Ok(());
+        }
         g.paused = start_paused;
         let cancellation_token = session.cancellation_token().child_token();
 
-        _start(self, start_paused, session, Some(g), cancellation_token)
+        _start(
+            self,
+            start_paused,
+            session,
+            Some(g),
+            cancellation_token,
+            admitted,
+        )
     }
 
     /// Discard saved verification state and schedule a complete check. This
     /// preserves the handle, file selection, limits and transfer accounting.
     pub async fn force_recheck(self: &Arc<Self>) -> std::result::Result<(), RecheckError> {
-        let was_paused = self.with_state(|state| match state {
-            ManagedTorrentState::Live(_) => Ok(false),
-            ManagedTorrentState::Paused(_) => Ok(true),
-            _ => Err(RecheckError::Busy),
-        })?;
-        if !was_paused {
+        let (was_paused, was_live) = {
+            let state = self.locked.read();
+            match &state.state {
+                ManagedTorrentState::Live(_) => (false, true),
+                ManagedTorrentState::Paused(_) => (state.paused, false),
+                _ => return Err(RecheckError::Busy),
+            }
+        };
+        if was_live {
             self.pause().await.map_err(RecheckError::Pause)?;
         }
         self.shared
@@ -692,7 +723,9 @@ impl ManagedTorrent {
 
     /// Pause the torrent if it's live.
     pub(crate) async fn pause(&self) -> anyhow::Result<()> {
-        if let Some(trackers) = self.pause_now()? {
+        let trackers = self.pause_now()?;
+        self.shared.refresh_activity();
+        if let Some(trackers) = trackers {
             trackers.stop().await;
         }
         Ok(())
@@ -713,6 +746,11 @@ impl ManagedTorrent {
                 let init = init.clone();
                 g.paused = true;
                 init.request_pause();
+                self.state_change_notify.notify_waiters();
+                Ok(None)
+            }
+            ManagedTorrentState::Paused(_) if !g.paused => {
+                g.paused = true;
                 self.state_change_notify.notify_waiters();
                 Ok(None)
             }
@@ -737,6 +775,7 @@ impl ManagedTorrent {
                 .map(|r| r.payload_length())
                 .unwrap_or_default(),
             file_progress: Vec::new(),
+            queued: false,
             state: S::Error,
             error: None,
             progress_bytes: 0,
@@ -761,6 +800,7 @@ impl ManagedTorrent {
                     resp.progress_bytes = i.checked_bytes.load(Ordering::Relaxed);
                 }
                 ManagedTorrentState::Paused(p) => {
+                    resp.queued = !g.paused;
                     resp.state = S::Paused;
                     let hns = p.hns();
                     resp.total_bytes = hns.total();
@@ -838,24 +878,29 @@ impl ManagedTorrent {
     #[inline(never)]
     pub fn wait_until_completed(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         async move {
-            // TODO: rewrite, this polling is horrible
-            let live = loop {
+            loop {
+                // Register before inspecting state so a demotion cannot strand
+                // us waiting for a live state whose peer tasks already stopped.
+                let changed = self.state_change_notify.notified();
                 let live = self.with_state(|s| match s {
-                    ManagedTorrentState::Initializing(_) | ManagedTorrentState::Paused(_) => {
-                        Ok(None)
-                    }
                     ManagedTorrentState::Live(l) => Ok(Some(l.clone())),
                     ManagedTorrentState::Error(e) => bail!("{:?}", e),
-                    ManagedTorrentState::None => bail!("bug: torrent state is None"),
+                    ManagedTorrentState::None => bail!("torrent has been removed"),
+                    _ => Ok(None),
                 })?;
                 if let Some(live) = live {
-                    break live;
+                    tokio::select! {
+                        _ = changed => continue,
+                        _ = live.wait_until_completed() => return Ok(()),
+                    }
+                } else if self.with_state(
+                    |state| matches!(state,ManagedTorrentState::Paused(p) if p.hns().finished()),
+                ) {
+                    return Ok(());
+                } else {
+                    changed.await;
                 }
-                let _ = timeout(Duration::from_secs(1), self.state_change_notify.notified()).await;
-            };
-
-            live.wait_until_completed().await;
-            Ok(())
+            }
         }
         .boxed()
     }
@@ -890,6 +935,7 @@ impl ManagedTorrent {
         };
 
         g.only_files = Some(only_files.iter().copied().collect());
+        self.shared.refresh_activity();
         Ok(())
     }
 }

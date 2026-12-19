@@ -140,6 +140,13 @@ impl TorrentStreams {
         self.new_pieces_notify.notify_waiters();
         reconnect
     }
+    pub(super) fn has_pending_requests(&self, chunks: &crate::chunk_tracker::ChunkTracker) -> bool {
+        self.requested_pieces
+            .read()
+            .as_deref()
+            .is_some_and(|pieces| pieces.iter().any(|p| !chunks.is_piece_have(*p)))
+    }
+
     pub(crate) fn is_piece_requested(&self, piece: ValidPieceIndex) -> bool {
         self.requested_pieces
             .read()
@@ -331,6 +338,7 @@ impl AsyncSeek for FileStream {
 impl Drop for FileStream {
     fn drop(&mut self) {
         self.streams.drop_stream(self.stream_id);
+        self.torrent.shared.refresh_activity();
     }
 }
 
@@ -429,6 +437,7 @@ impl ManagedTorrent {
             })??;
         }
         if streams.set_piece_request_queue(pieces) {
+            self.shared.refresh_activity();
             self.with_state(|state| {
                 if let crate::ManagedTorrentState::Live(l) = state {
                     l.reconnect_all_not_needed_peers();
@@ -529,6 +538,7 @@ impl ManagedTorrent {
         );
 
         streams.new_pieces_notify.notify_waiters();
+        s.torrent.shared.refresh_activity();
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
         Ok(s)

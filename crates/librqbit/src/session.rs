@@ -173,6 +173,7 @@ impl SessionDatabase {
 }
 
 pub struct Session {
+    pub(crate) activity: crate::torrent_state::activity::ActivityQueue,
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
     next_id: AtomicUsize,
@@ -554,6 +555,8 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    /// Queue downloads and seeds separately. Unlimited by default.
+    pub activity_limits: crate::ActivityLimits,
     /// Peer wire protocol policy for inbound and outbound TCP and uTP.
     pub encryption: crate::EncryptionPolicy,
     /// Trusted HTTP(S) origins for BEP 19 mirrors in public torrents.
@@ -630,6 +633,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            activity_limits: Default::default(),
             encryption: Default::default(),
             web_seed_origins: Vec::new(),
             dht: Some(DhtSessionConfig::default()),
@@ -974,6 +978,7 @@ impl Session {
             let (announce_port_tx, _) = watch::channel(initial_announce_port);
 
             let session = Arc::new(Self {
+                activity: crate::torrent_state::activity::ActivityQueue::new(opts.activity_limits),
                 persistence,
                 bitv_factory,
                 peer_id,
@@ -1014,6 +1019,8 @@ impl Session {
                 allowlist,
                 lsd,
             });
+
+            session.spawn_activity_queue();
 
             if let Some(mut listen) = listen_result {
                 if let Some(tcp) = listen.tcp_socket.take() {
@@ -1304,6 +1311,7 @@ impl Session {
 
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
+        self.activity.close();
         let torrents = self
             .db
             .read()
@@ -1764,6 +1772,7 @@ impl Session {
             .remove_torrent(id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
+        self.activity.refresh();
         if let Err(e) = removed.pause().await {
             debug!("error pausing torrent before deletion: {e:#}")
         }
