@@ -1005,14 +1005,18 @@ impl TorrentStateLive {
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
 
-        // if we have all the pieces of the file, reopen it read only
-        for (idx, file_info) in self
-            .metadata
-            .file_infos
+        // A piece can span files separated by empty entries. Locate the
+        // first overlap in logarithmic time, then skip those empty entries.
+        let start = self.lengths.piece_offset(id);
+        let end = start + u64::from(self.lengths.piece_length(id));
+        let files = &self.metadata.file_infos;
+        let first = files.partition_point(|f| f.offset_in_torrent + f.len <= start);
+        for (idx, file_info) in files
             .iter()
             .enumerate()
-            .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
-            .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
+            .skip(first)
+            .take_while(|(_, f)| f.offset_in_torrent < end)
+            .filter(|(_, f)| f.len != 0)
         {
             crate::session_persistence::resume::CleanResume::refresh(&self.shared, idx, file_info);
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
@@ -1677,6 +1681,7 @@ impl PeerHandler {
                 } else {
                     file_priorities.as_slice()
                 };
+                let racing = pieces.in_endgame();
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
@@ -1687,6 +1692,11 @@ impl PeerHandler {
                     can_steal: |p| self.state.piece_lock(p).try_write().is_some(),
                 });
 
+                if !racing && pieces.in_endgame() && !file_priorities.is_empty() {
+                    // An idle peer may have an assigned piece but none of the
+                    // previously queued work. Do not wait for its retry timer.
+                    self.state.streams.new_pieces_notify.notify_waiters();
+                }
                 match result {
                     AcquireResult::Reserved(piece) | AcquireResult::Endgame(piece) => {
                         trace!("reserved piece {}", piece);
@@ -2201,7 +2211,16 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
-                        g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
+                        let pieces = g.get_pieces_mut()?;
+                        let before = pieces.in_endgame();
+                        let elapsed = pieces.take_inflight(chunk_info.piece_index);
+                        if !before
+                            && pieces.in_endgame()
+                            && state.streams.background_completion_enabled()
+                        {
+                            state.streams.new_pieces_notify.notify_waiters();
+                        }
+                        elapsed
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         debug!("piece={} was done by someone else, ignoring", piece.index);

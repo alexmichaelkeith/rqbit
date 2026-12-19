@@ -21,6 +21,9 @@ pub struct ChunkTracker {
     //
     // needed initial value = selected & !have
     queue_pieces: BF,
+    // Endgame eligibility is checked on each reservation. Never scan a
+    // large bitfield to decide whether another peer should wake up.
+    queued: usize,
 
     // This has a bit set per each chunk (block) that we have written to the output file.
     // It doesn't mean it's valid yet. Used to track how much is left in each piece.
@@ -183,6 +186,7 @@ impl ChunkTracker {
                 .then(|| compute_chunk_have_status(&lengths, have_pieces.as_slice()))
                 .transpose()
                 .context("error computing chunk status")?,
+            queued: needed_pieces.count_ones(),
             queue_pieces: needed_pieces,
             selected: selected_pieces,
             lengths,
@@ -222,7 +226,18 @@ impl ChunkTracker {
     }
 
     pub fn reserve_needed_piece(&mut self, index: ValidPieceIndex) {
-        self.queue_pieces.set(index.get() as usize, false)
+        self.set_queued(index.get_usize(), false);
+    }
+
+    fn set_queued(&mut self, id: usize, queued: bool) {
+        if self.queue_pieces[id] != queued {
+            self.queue_pieces.set(id, queued);
+            if queued {
+                self.queued += 1;
+            } else {
+                self.queued -= 1;
+            }
+        }
     }
 
     pub fn get_hns(&self) -> &HaveNeededSelected {
@@ -286,7 +301,7 @@ impl ChunkTracker {
     pub(crate) fn requeue_incomplete(&mut self, index: ValidPieceIndex) {
         let id = index.get_usize();
         if !self.have.as_slice()[id] {
-            self.queue_pieces.set(id, self.selected[id]);
+            self.set_queued(id, self.selected[id]);
         }
     }
 
@@ -311,7 +326,7 @@ impl ChunkTracker {
         // anything that queues "selected and not have" - update_only_files() re-selecting
         // its file - queued it. A piece we have is not one a peer should be handed, so
         // whatever queued it in that window is undone here.
-        self.queue_pieces.set(id, false);
+        self.set_queued(id, false);
         if !self.have.as_slice()[id] {
             self.have.as_slice_mut().set(id, true);
             self.missing_pieces -= 1;
@@ -327,7 +342,7 @@ impl ChunkTracker {
     }
 
     pub(crate) fn has_queued_pieces(&self) -> bool {
-        self.queue_pieces.any()
+        self.queued != 0
     }
 
     pub(crate) fn has_all_pieces(&self) -> bool {
@@ -390,38 +405,12 @@ impl ChunkTracker {
             |idx| new_only_files.contains(&idx),
             file_infos,
         );
-        let prev_selected = std::mem::replace(&mut self.selected, selected);
-
-        // prev_selected=false and selected=true and have=false: requeue the piece
-        {
-            let mut b = BF::from_boxed_slice(
-                vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
-            );
-            for idx in self
-                .selected
-                .iter_ones()
-                .filter(|idx| !prev_selected[*idx] && !self.have.as_slice()[*idx])
-            {
-                b.set(idx, true);
-            }
-
-            for idx in b.iter_ones() {
-                #[allow(clippy::cast_possible_truncation)]
-                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
-                    self.mark_piece_broken_if_not_have(idx);
-                }
-            }
-        }
-
-        // selected=false, have=false: don't need the piece, and don't have it - cancel downloading it
-        {
-            // TODO: is there a better way to write this?
-            // self.queue_pieces &= self.have | self.selected;
-            let mut have_or_selected: BF = self.selected.clone();
-            have_or_selected |= self.have.as_slice();
-            self.queue_pieces &= have_or_selected;
-        }
-
+        // File selection only affects eligibility. A reader may still be
+        // receiving blocks from a file that was hidden and then reselected.
+        // Clearing these bits strands the old request at its last block.
+        self.selected = selected;
+        self.queue_pieces = compute_queued_pieces(self.have.as_slice(), &self.selected)?;
+        self.queued = self.queue_pieces.count_ones();
         self.hns = self.calc_hns();
         Ok(self.hns)
     }

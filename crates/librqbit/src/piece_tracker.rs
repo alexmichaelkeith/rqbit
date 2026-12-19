@@ -280,8 +280,7 @@ impl PieceTracker {
 
         // Only race ordinary downloads once all selected work is assigned.
         // One helper per piece bounds redundant traffic and cancellation state.
-        if self.inflight.len() <= 16
-            && !self.chunks.has_queued_pieces()
+        if self.in_endgame()
             && let Some((&piece, entry)) = self
                 .inflight
                 .iter_mut()
@@ -300,6 +299,10 @@ impl PieceTracker {
             return result;
         }
         AcquireResult::NoneAvailable
+    }
+
+    pub(crate) fn in_endgame(&self) -> bool {
+        (1..=16).contains(&self.inflight.len()) && !self.chunks.has_queued_pieces()
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -462,7 +465,13 @@ impl PieceTracker {
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
         self.rarity = None;
-        self.chunks.update_only_files(file_infos, new_only_files)
+        let hns = self.chunks.update_only_files(file_infos, new_only_files)?;
+        // The chunk tracker does not own reservations. Keep outstanding
+        // requests separate from queued work, even across reselection.
+        for &id in self.inflight.keys().chain(self.verifying.iter()) {
+            self.chunks.reserve_needed_piece(id);
+        }
+        Ok(hns)
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.

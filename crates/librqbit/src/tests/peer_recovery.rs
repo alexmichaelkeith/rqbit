@@ -37,6 +37,10 @@ impl Download {
             b"eee12:meta versioni2e4:name4:data12:piece lengthi32768ee12:piece layersdee",
         ]
         .concat();
+        Self::from_metadata(data).await
+    }
+
+    async fn from_metadata(data: Vec<u8>) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let session = Session::new_with_opts(
             dir.path().into(),
@@ -65,6 +69,10 @@ impl Download {
     }
 
     async fn peer(&self, id: u8) -> anyhow::Result<TcpStream> {
+        self.with_pieces(id, 128).await
+    }
+
+    async fn with_pieces(&self, id: u8, bits: u8) -> anyhow::Result<TcpStream> {
         let mut socket = TcpStream::connect(self.session.listen_addr().unwrap()).await?;
         socket.set_nodelay(true)?;
         let mut handshake = [0; 68];
@@ -74,7 +82,7 @@ impl Download {
         handshake[20..28].fill(0);
         socket.write_all(&handshake).await?;
         timeout(WAIT, socket.read_exact(&mut handshake)).await??;
-        socket.write_all(&[0, 0, 0, 2, 5, 128]).await?;
+        socket.write_all(&[0, 0, 0, 2, 5, bits]).await?;
         let mut interested = [0; 5];
         timeout(WAIT, socket.read_exact(&mut interested)).await??;
         assert_eq!(interested, [0, 0, 0, 1, 2]);
@@ -180,4 +188,68 @@ async fn disconnect_transfers_partial_piece_to_a_new_peer() -> anyhow::Result<()
     expect(&mut b, 6, BLOCK).await?;
     send(&mut b, BLOCK, TAIL).await?;
     download.finish(0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reselecting_a_streamed_file_keeps_its_inflight_blocks() -> anyhow::Result<()> {
+    let download = Download::start().await?;
+    let handle = &download.handle;
+    let index = handle.with_metadata(|m| m.lengths().validate_piece_index(0).unwrap())?;
+    handle.set_piece_request_queue(Some(vec![index]))?;
+    let mut peer = download.peer(6).await?;
+    expect(&mut peer, 6, 0).await?;
+    expect(&mut peer, 6, BLOCK).await?;
+    send(&mut peer, 0, &HEAD).await?;
+    // Wait for a response to a subsequent frame so the head is on disk.
+    peer.write_all(&[0, 0, 0, 1, 2]).await?;
+    let mut unchoke = [0; 5];
+    timeout(WAIT, peer.read_exact(&mut unchoke)).await??;
+    assert_eq!(unchoke, [0, 0, 0, 1, 1]);
+    download
+        .session
+        .update_only_files(handle, &Default::default())
+        .await?;
+    download
+        .session
+        .update_only_files(handle, &[0].into())
+        .await?;
+    send(&mut peer, BLOCK, TAIL).await?;
+    download.finish(0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endgame_wakes_peer_missing_the_last_unassigned_piece() -> anyhow::Result<()> {
+    let (info, _) = super::tracker_lifecycle::v2_pair_info();
+    let download =
+        Download::from_metadata([b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat())
+            .await?;
+    async fn request(peer: &mut TcpStream, piece: u8, len: u8) -> anyhow::Result<()> {
+        let mut bytes = [0; 17];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut bytes)).await??;
+        assert_eq!(
+            bytes,
+            [0, 0, 0, 13, 6, 0, 0, 0, piece, 0, 0, 0, 0, 0, 0, 0, len]
+        );
+        Ok(())
+    }
+    let mut a = download.with_pieces(7, 128).await?;
+    request(&mut a, 0, 3).await?;
+    let mut helper = download.with_pieces(8, 128).await?;
+    // No duplicates while piece one is unassigned.
+    assert!(
+        timeout(Duration::from_millis(150), helper.read_u8())
+            .await
+            .is_err()
+    );
+    let mut b = download.with_pieces(9, 64).await?;
+    request(&mut b, 1, 2).await?;
+    // The helper now has work without any new bitfield or HAVE message.
+    request(&mut helper, 0, 3).await?;
+    send(&mut helper, 0, b"abc").await?;
+    b.write_all(&[0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, b'd', b'e'])
+        .await?;
+    timeout(WAIT, download.handle.wait_until_completed()).await??;
+    assert_eq!(download.session.transfer_totals().downloaded_bytes, 5);
+    download.session.stop().await;
+    Ok(())
 }
