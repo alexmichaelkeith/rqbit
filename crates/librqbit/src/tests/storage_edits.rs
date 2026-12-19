@@ -349,3 +349,80 @@ async fn file_cache_two_handles_serve_many_files_across_torrents_moves_and_resum
     session.stop().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_payload_open_refuses_linked_root_parent_leaf_and_special_files()
+-> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let original = outside.path().join("a");
+    fs::write(&original, b"never change this")?;
+    let (info, _) = v2_pair_info();
+    let data = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let dir = root.path().join("pair");
+    let session = Session::new_with_opts(
+        root.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let add = |nested: bool| {
+        session.add_torrent(
+            AddTorrent::from_bytes(data.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                renamed_files: if nested {
+                    [(0, "link/a".into())].into_iter().collect()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+    };
+    symlink(outside.path(), &dir)?;
+    assert!(add(false).await.is_err());
+    assert!(!outside.path().join("b").exists());
+    fs::remove_file(&dir)?;
+    fs::create_dir(&dir)?;
+    symlink(outside.path(), dir.join("link"))?;
+    assert!(add(true).await.is_err());
+    symlink(&original, dir.join("a"))?;
+    assert!(add(false).await.is_err());
+    fs::remove_file(dir.join("a"))?;
+    let _special = std::os::unix::net::UnixListener::bind(dir.join("a"))?;
+    assert!(add(false).await.is_err());
+    assert_eq!(fs::read(&original)?, b"never change this");
+    session.stop().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_recheck_and_delete_never_follow_substituted_parents() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let (session, t) = pair(root.path(), state.path()).await?;
+    session.rename_file(&t, 0, "nested/a".into()).await?;
+    session.pause(&t).await?;
+    let dir = t.output_folder();
+    fs::write(outside.path().join("a"), b"other contents")?;
+    fs::rename(dir.join("nested"), dir.join("saved"))?;
+    std::os::unix::fs::symlink(outside.path(), dir.join("nested"))?;
+    assert!(t.force_recheck().await.is_err());
+    // The second name is still a regular file, but not the one we opened.
+    fs::rename(dir.join("b"), dir.join("saved-b"))?;
+    fs::write(dir.join("b"), b"xx")?;
+    session.delete(t.id().into(), true).await?;
+    assert_eq!(fs::read(outside.path().join("a"))?, b"other contents");
+    assert_eq!(fs::read(dir.join("saved/a"))?, b"abc");
+    assert_eq!(fs::read(dir.join("saved-b"))?, b"de");
+    assert_eq!(fs::read(dir.join("b"))?, b"xx");
+    session.stop().await;
+    Ok(())
+}

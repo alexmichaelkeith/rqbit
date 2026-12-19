@@ -1,5 +1,4 @@
 use std::{
-    fs::OpenOptions,
     io::IoSlice,
     path::{Path, PathBuf},
 };
@@ -14,7 +13,7 @@ use crate::{
 
 use crate::storage::{StorageFactory, TorrentStorage};
 
-use super::opened_file::OpenedFile;
+use super::{opened_file::OpenedFile, payload::Root};
 
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
@@ -107,8 +106,13 @@ impl TorrentStorage for FilesystemStorage {
         return of.lock_read()?.pwrite_all_vectored(offset, bufs);
     }
 
-    fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
-        Ok(std::fs::remove_file(self.output_folder.join(filename))?)
+    fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {
+        let original = self
+            .opened_files
+            .get(file_id)
+            .context("unknown payload file")?
+            .lock_read()?;
+        Ok(Root::open(&self.output_folder, false)?.remove(filename, &original)?)
     }
 
     fn preallocate_file(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
@@ -147,15 +151,18 @@ impl TorrentStorage for FilesystemStorage {
     }
 
     fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
-        let path = self.output_folder.join(path);
-        if !path.is_dir() {
-            anyhow::bail!("cannot remove dir: {path:?} is not a directory")
-        }
-        if std::fs::read_dir(&path)?.count() == 0 {
-            std::fs::remove_dir(&path).with_context(|| format!("error removing {path:?}"))
+        let root = Root::open(&self.output_folder, false)?;
+        let result = if path.as_os_str().is_empty() {
+            std::fs::remove_dir(&self.output_folder)
         } else {
-            warn!("did not remove {path:?} as it was not empty");
-            Ok(())
+            root.remove_directory(path)
+        };
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                warn!(?path, "did not remove nonempty directory");
+                Ok(())
+            }
+            result => result.context("error removing payload directory"),
         }
     }
 
@@ -189,7 +196,8 @@ impl FilesystemStorage {
         metadata: &TorrentMetadata,
         allow_overwrite: bool,
     ) -> anyhow::Result<()> {
-        let mut files = Vec::<OpenedFile>::new();
+        let root = Root::open(&self.output_folder, true)?;
+        let mut files = Vec::with_capacity(metadata.file_infos.len());
         for (idx, file_details) in metadata.file_infos.iter().enumerate() {
             let mut full_path = self.output_folder.clone();
             let relative_path = self
@@ -202,29 +210,11 @@ impl FilesystemStorage {
                 files.push(OpenedFile::new_dummy());
                 continue;
             };
-            std::fs::create_dir_all(full_path.parent().context("bug: no parent")?)?;
-            let f = if allow_overwrite {
-                OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&full_path)
-                    .with_context(|| format!("error opening {full_path:?} in read/write mode"))?
-            } else {
-                // create_new does not seem to work with read(true), so calling this twice.
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&full_path)
-                    .with_context(|| {
-                        format!(
-                            "error creating a new file (because allow_overwrite = false) {:?}",
-                            full_path
-                        )
-                    })?;
-                OpenOptions::new().read(true).write(true).open(&full_path)?
-            };
+            let f = root
+                .payload(relative_path, allow_overwrite)
+                .with_context(|| {
+                    format!("opening payload {full_path:?} (overwrite={allow_overwrite})")
+                })?;
             files.push(OpenedFile::new(
                 full_path,
                 f,

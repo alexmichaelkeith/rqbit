@@ -2,6 +2,7 @@
 pub(crate) mod cache;
 mod fs;
 pub(crate) mod opened_file;
+mod payload;
 mod preallocate;
 mod sparse;
 
