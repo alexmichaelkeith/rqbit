@@ -1574,3 +1574,92 @@ async fn file_priorities_survive_pause_and_json_restart() -> anyhow::Result<()> 
     session.stop().await;
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_tracker_tiers_keeps_live_peer_state_and_restores_public_override()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = Url::parse(&format!("http://{}/backup", second.local_addr()?))?;
+    let mut bytes = metainfo(&format!("http://{}", first.local_addr()?));
+    let private = bytes.clone();
+    let key = b"7:privatei1e";
+    let start = bytes.windows(key.len()).position(|w| w == key).unwrap();
+    bytes.drain(start..start + key.len());
+    let (tx1, mut rx1) = mpsc::unbounded_channel();
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let a = tokio::spawn(tracker(first, 0, tx1));
+    let b = tokio::spawn(tracker(second, 0, tx2));
+    let folder = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let open = || {
+        Session::new_with_opts(
+            folder.path().into(),
+            SessionOptions {
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let t = session
+        .add_torrent(AddTorrent::from_bytes(bytes), None)
+        .await?
+        .into_handle()
+        .context("public")?;
+    expect(&mut rx1, "/unavailable", "started", 0, 3).await?;
+    expect(&mut rx1, "/backup", "started", 0, 3).await?;
+    let before = t.live().context("not live")?;
+    assert!(matches!(
+        session
+            .replace_tracker_tiers(&t, Some(vec![vec![url.clone(), url.clone()]]))
+            .await,
+        Err(crate::TrackerEditError::Duplicate)
+    ));
+    let replacement = vec![vec![url]];
+    session
+        .replace_tracker_tiers(&t, Some(replacement.clone()))
+        .await?;
+    expect(&mut rx1, "/backup", "stopped", 0, 3).await?;
+    expect(&mut rx2, "/backup", "started", 0, 3).await?;
+    assert!(std::sync::Arc::ptr_eq(&before, &t.live().unwrap()));
+    let id = t.id();
+    session.stop().await;
+    expect(&mut rx2, "/backup", "stopped", 0, 3).await?;
+    drop(before);
+    drop(t);
+    drop(session);
+    let session = open().await?;
+    let t = session.get(id.into()).context("restored")?;
+    expect(&mut rx2, "/backup", "started", 0, 3).await?;
+    assert_eq!(t.tracker_tiers(), replacement);
+    assert!(rx1.is_empty());
+    session.replace_tracker_tiers(&t, Some(vec![])).await?;
+    expect(&mut rx2, "/backup", "stopped", 0, 3).await?;
+    assert!(!t.reannounce());
+    session.delete(id.into(), false).await?;
+    let private = session
+        .add_torrent(
+            AddTorrent::from_bytes(private),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                paused: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("private")?;
+    assert!(matches!(
+        session
+            .replace_tracker_tiers(&private, Some(replacement))
+            .await,
+        Err(crate::TrackerEditError::Private)
+    ));
+    session.stop().await;
+    a.abort();
+    b.abort();
+    Ok(())
+}

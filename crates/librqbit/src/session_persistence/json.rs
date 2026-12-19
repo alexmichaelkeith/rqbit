@@ -159,6 +159,7 @@ impl JsonSessionPersistenceStore {
             is_paused: torrent.is_paused(),
             totals: torrent.transfer_totals(),
             clean: None,
+            tracker_override: torrent.shared.tracker_override.read().clone(),
             file_priorities: Some(torrent.file_priorities()),
             output_folder: torrent.shared().options.output_folder.clone(),
         };

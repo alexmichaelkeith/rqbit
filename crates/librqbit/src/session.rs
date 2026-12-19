@@ -424,6 +424,9 @@ pub struct AddTorrentOptions {
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
 
+    /// Replace the public metainfo tiers. None keeps the original list.
+    #[serde(default)]
+    pub tracker_tiers: Option<Vec<Vec<url::Url>>>,
     // Custom trackers
     pub trackers: Option<Vec<String>>,
 }
@@ -1548,6 +1551,12 @@ impl Session {
             .unwrap_or_else(|| vec![crate::FilePriority::Normal; metadata.file_infos.len()]);
         crate::FilePriority::validate(&file_priorities, metadata.file_infos.len())?;
         let private = metadata.info.info().private;
+        if let Some(tiers) = &opts.tracker_tiers {
+            if private {
+                return Err(crate::TrackerEditError::Private.into());
+            }
+            crate::tracker_edits::validate(tiers)?;
+        }
         let web_seeds = if private {
             vec![]
         } else {
@@ -1648,6 +1657,8 @@ impl Session {
                 alternate_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                tracker_override: parking_lot::RwLock::new(opts.tracker_tiers),
+                tracker_edits: Default::default(),
                 file_priorities: parking_lot::RwLock::new(file_priorities),
                 web_seeds,
                 verified_resume: Default::default(),
@@ -1828,7 +1839,7 @@ impl Session {
         }
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            t.tracker_tiers().into_iter().flatten().collect(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -1869,10 +1880,20 @@ impl Session {
                 Some(futures::stream::iter(shared.options.initial_peers.clone())),
             )
         };
+        merge_two_optional_streams(other, self.tracker_peers(live))
+    }
+
+    pub(crate) fn tracker_peers(&self, live: &Arc<TorrentStateLive>) -> Option<PeerStream> {
+        let shared = &live.shared;
         if self.disable_trackers || shared.options.disable_trackers {
-            return other;
+            return None;
         }
-        let mut tiers = shared.tracker_tiers.clone();
+        let private = live.info().info().private;
+        let mut tiers = shared
+            .tracker_override
+            .read()
+            .clone()
+            .unwrap_or_else(|| shared.tracker_tiers.clone());
         if !private {
             tiers.extend(self.trackers.iter().cloned().map(|url| vec![url]));
         }
@@ -1886,8 +1907,7 @@ impl Session {
             self.udp_tracker_client.clone(),
             self.resolver.clone(),
         ));
-        let trackers = live.start_trackers(comms, tiers, private);
-        merge_two_optional_streams(other, trackers)
+        live.start_trackers(comms, tiers, private)
     }
 
     // Get a peer stream from both DHT and trackers.
@@ -1929,7 +1949,7 @@ impl Session {
         )
     }
 
-    async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
+    pub(crate) async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.update_metadata(handle.id(), handle).await
         {

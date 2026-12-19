@@ -136,3 +136,31 @@ pub async fn h_update_file_priorities(
         })?;
     Ok(Json(torrent.file_priorities()))
 }
+
+pub async fn h_replace_trackers(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+    Json(tiers): Json<Option<Vec<Vec<url::Url>>>>,
+) -> Result<impl IntoResponse> {
+    use crate::TrackerEditError;
+    use axum::http::StatusCode;
+    let torrent = state.api.mgr_handle(id)?;
+    state
+        .api
+        .session()
+        .replace_tracker_tiers(&torrent, tiers)
+        .await
+        .map_err(|error| match error {
+            TrackerEditError::Interrupted => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Tracker update interrupted",
+            ),
+            TrackerEditError::Missing => (StatusCode::NOT_FOUND, "Torrent removed"),
+            TrackerEditError::Private => (
+                StatusCode::CONFLICT,
+                "Private torrents keep their original announce list",
+            ),
+            _ => (StatusCode::UNPROCESSABLE_ENTITY, "Invalid tracker tiers"),
+        })?;
+    Ok(Json(EmptyJsonResponse {}))
+}

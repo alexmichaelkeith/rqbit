@@ -289,6 +289,8 @@ pub struct ManagedTorrentShared {
     pub trackers: HashSet<url::Url>,
     pub(crate) web_seeds: Vec<url::Url>,
     pub(crate) file_priorities: parking_lot::RwLock<Vec<crate::FilePriority>>,
+    pub(crate) tracker_edits: tokio::sync::Mutex<()>,
+    pub(crate) tracker_override: parking_lot::RwLock<Option<Vec<Vec<url::Url>>>>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
     pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
@@ -926,7 +928,7 @@ fn spawn_fatal_errors_receiver(
     );
 }
 
-fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
+pub(crate) fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
     live.spawn(
         debug_span!(parent: live.torrent().span.clone(), "external_peer_adder"),
         format!("[{}]external_peer_adder", live.shared.id),

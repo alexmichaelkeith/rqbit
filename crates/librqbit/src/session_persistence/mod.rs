@@ -32,6 +32,8 @@ pub struct SerializedTorrent {
     only_files: Option<Vec<usize>>,
     is_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracker_override: Option<Vec<Vec<url::Url>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     file_priorities: Option<Vec<crate::FilePriority>>,
     #[serde(default)]
     totals: crate::TransferTotals,
@@ -58,6 +60,7 @@ impl SerializedTorrent {
 
         let opts = AddTorrentOptions {
             paused: self.is_paused,
+            tracker_tiers: self.tracker_override,
             file_priorities: self.file_priorities,
             initial_transfer_totals: self.totals,
             output_folder: Some(

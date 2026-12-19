@@ -44,6 +44,7 @@ impl TorrentsTableRecord {
                     .map(|v| v.into_iter().map(|v| v as usize).collect()),
                 is_paused: self.is_paused,
                 clean: None,
+                tracker_override: None,
                 file_priorities: None,
                 totals: crate::TransferTotals {
                     uploaded_bytes: self.uploaded_bytes.try_into().ok()?,
