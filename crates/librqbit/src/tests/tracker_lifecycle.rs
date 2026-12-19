@@ -56,10 +56,10 @@ async fn tracker(
         reader.read_line(&mut line).await?;
         let target = line.split_whitespace().nth(1).context("request")?;
         let url = Url::parse(&format!("http://localhost{target}"))?;
-        let mut body = b"d8:intervali3600e5:peers6:".to_vec();
+        let mut body = b"d8:completei4e10:incompletei2e8:intervali3600e5:peers6:".to_vec();
         body.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
         body.extend_from_slice(&seed_port.to_be_bytes());
-        body.push(b'e');
+        body.extend_from_slice(b"15:warning message4:slowe");
         if url.path() != "/backup" {
             body = b"d14:failure reason4:busye".to_vec();
         }
@@ -170,6 +170,17 @@ async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
     expect(&mut seen, "/backup", "started", 0, 3).await?;
     expect(&mut seen, "/backup", "completed", 3, 0).await?;
     assert_eq!(std::fs::read(destination.path().join("test"))?, b"abc");
+    let reports = handle.stats().trackers;
+    assert_eq!(reports.len(), 2);
+    let good = reports
+        .iter()
+        .find(|t| t.failure.is_none())
+        .context("active tracker")?;
+    assert_eq!(good.counts.seeders, Some(4));
+    assert_eq!(good.counts.leechers, Some(2));
+    assert_eq!(good.warning.as_deref(), Some("slow"));
+    assert!(reports.iter().any(|t| t.failure.as_deref() == Some("busy")));
+    assert!(reports.iter().all(|t| t.endpoint == base));
     assert_eq!(seed.transfer_totals().uploaded_bytes, 3);
     assert_eq!(handle.transfer_totals().downloaded_bytes, 3);
     session.pause(&handle).await?;
@@ -499,5 +510,165 @@ async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp
     }
     assert_eq!(handle.transfer_totals().uploaded_bytes, 6);
     seed.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scrape_active_http_tracker_reports_counts_and_hides_passkey() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let mut data = metainfo(&origin);
+    let info = data.windows(6).position(|s| s == b"4:info").unwrap();
+    let url = format!("{origin}/example-key/announce.php?code=example-query");
+    data.splice(..info, format!("d8:announce{}:{url}", url.len()).bytes());
+    let meta = librqbit_core::torrent_metainfo::torrent_from_bytes(&data).unwrap();
+    let hash = meta.info_hash;
+    let server = tokio::spawn(async move {
+        for expected in ["announce.php", "scrape.php", "announce.php"] {
+            let (socket, _) = listener.accept().await?;
+            let mut rx = BufReader::new(socket);
+            let mut line = String::new();
+            rx.read_line(&mut line).await?;
+            let path = line.split_whitespace().nth(1).context("request")?;
+            assert!(path.starts_with(&format!("/example-key/{expected}?")));
+            assert!(path.contains("code=example-query"));
+            assert_eq!(path.matches("info_hash=").count(), 1);
+            let body = if expected == "scrape.php" {
+                [
+                    b"d5:filesd20:".as_slice(),
+                    &hash.0,
+                    b"d8:completei31e10:downloadedi85e10:incompletei12eeee",
+                ]
+                .concat()
+            } else {
+                let warning = "slow example-key example-query";
+                format!(
+                    "d8:intervali3600e5:peers0:15:warning message{}:{warning}e",
+                    warning.len()
+                )
+                .into_bytes()
+            };
+            loop {
+                line.clear();
+                if rx.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            rx.get_mut().write_all(response.as_bytes()).await?;
+            rx.get_mut().write_all(&body).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let dst = tempfile::tempdir()?;
+    let session = Session::new_with_opts(dst.path().into(), isolated()).await?;
+    let h = session
+        .add_torrent(AddTorrent::from_bytes(data), None)
+        .await?
+        .into_handle()
+        .context("handle")?;
+    timeout(Duration::from_secs(6), async {
+        while h.stats().trackers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let counts = h.scrape_tracker().await?;
+    assert_eq!(
+        (counts.seeders, counts.completed, counts.leechers),
+        (Some(31), Some(85), Some(12))
+    );
+    let t = &h.stats().trackers[0];
+    assert_eq!(t.endpoint, origin);
+    assert_eq!(t.counts, counts);
+    assert_eq!(t.warning.as_deref(), Some("slow [redacted] [redacted]"));
+    session.pause(&h).await?;
+    assert!(matches!(
+        h.scrape_tracker().await,
+        Err(crate::ScrapeError::Inactive)
+    ));
+    timeout(Duration::from_secs(5), server).await???;
+    session.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "http-api")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -> anyhow::Result<()>
+{
+    use crate::{api::Api, http_api::HttpApi};
+    use librqbit_dualstack_sockets::{BindOpts, TcpListener as DualListener};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+            Some(AddTorrentOptions {
+                paused: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("torrent")?;
+    t.wait_until_initialized().await?;
+    let listener = DualListener::bind_tcp(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        BindOpts {
+            request_dualstack: false,
+            reuseport: false,
+            device: None,
+        },
+    )?;
+    let url = format!("http://{}/torrents/{}", listener.bind_addr(), t.id());
+    let api = Api::new(
+        session.clone(),
+        None,
+        #[cfg(feature = "tracing-subscriber-utils")]
+        None,
+    );
+    let server = tokio::spawn(HttpApi::new(api, None).make_http_api_and_run(listener, None));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .no_proxy()
+        .build()?;
+    let caps = serde_json::json!({"peer_limit":7,"upload_bps":12000,"download_bps":null});
+    let set = client
+        .post(format!("{url}/limits"))
+        .json(&caps)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(set.json::<serde_json::Value>().await?, caps);
+    let get = client
+        .get(format!("{url}/limits"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(get.json::<serde_json::Value>().await?, caps);
+    assert_eq!(t.limits().peer_limit, 7);
+    assert_eq!(
+        client
+            .post(format!("{url}/scrape"))
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        409
+    );
+    server.abort();
+    session.stop().await;
     Ok(())
 }

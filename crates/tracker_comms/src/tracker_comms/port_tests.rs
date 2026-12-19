@@ -243,6 +243,12 @@ async fn udp_lifecycle_reports_real_traffic_and_verified_left_only_once() {
                     response.extend_from_slice(&5u32.to_be_bytes());
                     response.extend_from_slice(&[0; 8]);
                 }
+                2 => {
+                    assert_eq!(bytes[16..36], [0; 20]);
+                    for count in [13u32, 151, 23] {
+                        response.extend_from_slice(&count.to_be_bytes());
+                    }
+                }
                 _ => panic!("unexpected tracker action"),
             }
             socket.send_to(&response, addr).await.unwrap();
@@ -270,6 +276,11 @@ async fn udp_lifecycle_reports_real_traffic_and_verified_left_only_once() {
         assert_eq!(rx.recv().await, Some((EVENT_COMPLETED, 451, 0, 712)));
         handle.completed();
         assert_eq!(rx.recv().await, Some((EVENT_NONE, 451, 0, 712)));
+        let counts = handle.scrape.scrape().await.unwrap();
+        assert_eq!(
+            (counts.seeders, counts.completed, counts.leechers),
+            (Some(13), Some(151), Some(23))
+        );
         handle.stop().await;
         assert_eq!(rx.recv().await, Some((EVENT_STOPPED, 451, 0, 712)));
     })

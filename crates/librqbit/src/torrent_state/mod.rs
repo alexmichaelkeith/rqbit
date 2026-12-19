@@ -219,6 +219,8 @@ pub struct ManagedTorrentShared {
     pub trackers: HashSet<url::Url>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
+    pub(crate) tracker_reports:
+        Arc<RwLock<std::collections::BTreeMap<url::Url, crate::TrackerStatus>>>,
     pub(crate) peer_limit: Arc<PeerLimit>,
     pub(crate) ratelimits: Limits,
     pub peer_id: Id20,
@@ -289,6 +291,15 @@ impl ManagedTorrent {
         self.shared
             .ratelimits
             .set_download_bps(config.rates.download_bps);
+    }
+
+    /// Refresh counts on the active announce endpoint without contacting backup trackers.
+    pub async fn scrape_tracker(&self) -> Result<crate::TrackerCounts, crate::ScrapeError> {
+        let scrape = self
+            .live()
+            .and_then(|live| live.tracker_scrape())
+            .ok_or(crate::ScrapeError::Inactive)?;
+        scrape.scrape().await
     }
 
     pub fn id(&self) -> TorrentId {
@@ -589,6 +600,13 @@ impl ManagedTorrent {
             progress_bytes: 0,
             uploaded_bytes: 0,
             all_time: self.transfer_totals(),
+            trackers: self
+                .shared
+                .tracker_reports
+                .read()
+                .values()
+                .cloned()
+                .collect(),
             finished: false,
             live: None,
         };

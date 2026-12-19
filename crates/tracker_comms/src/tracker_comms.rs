@@ -34,6 +34,29 @@ struct AnnounceIntervals {
 
 #[cfg(test)]
 mod port_tests;
+mod scrape;
+pub use scrape::{ScrapeError, TrackerCounts, TrackerScrape, TrackerStatus};
+
+#[derive(Debug, thiserror::Error)]
+#[error("tracker failure")]
+pub(crate) struct TrackerFailure(pub String);
+
+fn message(url: &Url, text: &str) -> String {
+    let mut text: String = text.chars().take(512).filter(|c| !c.is_control()).collect();
+    // Tracker errors sometimes echo the passkey in a path or query.
+    for part in url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty() && !s.starts_with("announce"))
+    {
+        text = text.replace(part, "[redacted]");
+    }
+    for (_, value) in url.query_pairs().filter(|(_, v)| !v.is_empty()) {
+        text = text.replace(value.as_ref(), "[redacted]");
+    }
+    text.chars().take(512).collect()
+}
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -82,6 +105,8 @@ pub trait TorrentStatsProvider: Send + Sync {
 
     /// Called before distributing peers so a private swarm can retire old connections.
     fn on_peers(&self, _switched: bool, _peers: &[SocketAddr]) {}
+    fn on_status(&self, _url: &Url, _status: TrackerStatus) {}
+    fn on_scrape(&self, _url: &Url, _counts: TrackerCounts) {}
 }
 
 impl TorrentStatsProvider for () {
@@ -94,6 +119,7 @@ const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
 pub struct TrackerHandle {
+    pub scrape: TrackerScrape,
     completed: Arc<Notify>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -122,6 +148,8 @@ impl Drop for TrackerHandle {
 }
 
 struct AnnounceResponse {
+    counts: TrackerCounts,
+    warning: Option<String>,
     interval: AnnounceIntervals,
     peers: Vec<SocketAddr>,
 }
@@ -316,12 +344,26 @@ impl TrackerComms {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let completed = Arc::new(Notify::new());
         let initially_complete = self.stats.get().is_completed();
+        let scraper = TrackerScrape {
+            comms: self.clone(),
+            active: Default::default(),
+            stop: stop.clone(),
+        };
         let task = tokio::spawn({
+            let active_url = scraper.active.clone();
             let completed = completed.clone();
             let stop = stop.clone();
             async move {
-                self.monitor(tiers, private, tx, stop, completed, initially_complete)
-                    .await;
+                self.monitor(
+                    tiers,
+                    private,
+                    tx,
+                    stop,
+                    completed,
+                    initially_complete,
+                    active_url,
+                )
+                .await;
             }
         });
         let stream = async_stream::stream! {
@@ -332,6 +374,7 @@ impl TrackerComms {
         Some((
             stream.boxed(),
             TrackerHandle {
+                scrape: scraper,
                 completed,
                 stop,
                 task,
@@ -339,6 +382,7 @@ impl TrackerComms {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn monitor(
         &self,
         mut tiers: Vec<Vec<Url>>,
@@ -347,6 +391,7 @@ impl TrackerComms {
         stop: CancellationToken,
         completed: Arc<Notify>,
         mut completion_sent: bool,
+        active_url: Arc<parking_lot::Mutex<Option<Url>>>,
     ) {
         let mut port_rx = self.announce_port_rx.clone();
         let mut active: Option<Url> = None;
@@ -386,10 +431,42 @@ impl TrackerComms {
                                 .await
                         };
                         pending_start = None;
-                        let Ok(Ok(response)) = result else {
-                            debug!(tracker = ?url.host_str(), "tracker announce failed, trying next URL");
-                            continue;
+                        let endpoint = format!(
+                            "{}://{}",
+                            url.scheme(),
+                            &url[url::Position::BeforeHost..url::Position::AfterPort]
+                        );
+                        let response = match result {
+                            Ok(Ok(response)) => response,
+                            err => {
+                                let failure = match err {
+                                    Ok(Err(error)) => error
+                                        .downcast_ref::<TrackerFailure>()
+                                        .map(|e| message(url, &e.0))
+                                        .unwrap_or_else(|| "Announce failed".into()),
+                                    _ => "Announce timed out".into(),
+                                };
+                                self.stats.on_status(
+                                    url,
+                                    TrackerStatus {
+                                        endpoint,
+                                        failure: Some(failure),
+                                        ..Default::default()
+                                    },
+                                );
+                                continue;
+                            }
                         };
+                        self.stats.on_status(
+                            url,
+                            TrackerStatus {
+                                endpoint,
+                                counts: response.counts,
+                                warning: response.warning.clone(),
+                                failure: None,
+                            },
+                        );
+                        *active_url.lock() = Some(url.clone());
                         let switched = active.is_some() && starting;
                         active = Some(url.clone());
                         self.stats.on_peers(switched, &response.peers);
@@ -534,10 +611,9 @@ impl TrackerComms {
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
-            anyhow::bail!(
-                "tracker returned failure. Failure reason: {}",
-                error.failure_reason
-            )
+            anyhow::bail!(TrackerFailure(
+                String::from_utf8_lossy(error.failure_reason.as_ref()).into_owned()
+            ))
         };
         let response = bencode::from_bytes_with_rest::<tracker_comms_http::TrackerResponse>(&bytes)
             .map_err(|e| {
@@ -547,6 +623,14 @@ impl TrackerComms {
             .0;
 
         Ok(AnnounceResponse {
+            counts: TrackerCounts {
+                seeders: response.complete,
+                leechers: response.incomplete,
+                completed: response.downloaded,
+            },
+            warning: response
+                .warning_message
+                .map(|msg| message(tracker_url, &String::from_utf8_lossy(msg.as_ref()))),
             peers: response.iter_peers().collect(),
             interval: AnnounceIntervals {
                 regular: Duration::from_secs(
@@ -587,6 +671,12 @@ impl TrackerComms {
         };
         let response = self.udp.announce(addr, request).await?;
         Ok(AnnounceResponse {
+            counts: TrackerCounts {
+                seeders: Some(response.seeders.into()),
+                leechers: Some(response.leechers.into()),
+                completed: None,
+            },
+            warning: None,
             peers: response.addrs,
             interval: AnnounceIntervals {
                 regular: Duration::from_secs(response.interval.max(5) as u64),

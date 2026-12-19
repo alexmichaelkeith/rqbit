@@ -16,7 +16,7 @@ use tracing::{debug, debug_span, trace, warn};
 
 const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
-// const ACTION_SCRAPE: u32 = 2;
+const ACTION_SCRAPE: u32 = 2;
 const ACTION_ERROR: u32 = 3;
 
 pub const EVENT_NONE: u32 = 0;
@@ -49,6 +49,7 @@ pub struct AnnounceFields {
 pub enum Request {
     Connect,
     Announce(ConnectionId, AnnounceFields),
+    Scrape(ConnectionId, Id20),
 }
 
 impl Request {
@@ -79,6 +80,12 @@ impl Request {
                 w.extend_from_slice(&CONNECTION_ID_MAGIC.to_be_bytes())?;
                 w.extend_from_slice(&ACTION_CONNECT.to_be_bytes())?;
                 w.extend_from_slice(&transaction_id.to_be_bytes())?;
+            }
+            Request::Scrape(connection_id, hash) => {
+                w.extend_from_slice(&connection_id.to_be_bytes())?;
+                w.extend_from_slice(&ACTION_SCRAPE.to_be_bytes())?;
+                w.extend_from_slice(&transaction_id.to_be_bytes())?;
+                w.extend_from_slice(&hash.0)?;
             }
             Request::Announce(connection_id, fields) => {
                 w.extend_from_slice(&connection_id.to_be_bytes())?;
@@ -114,6 +121,7 @@ pub struct AnnounceResponse {
 pub enum Response {
     Connect(ConnectionId),
     Announce(AnnounceResponse),
+    Scrape(crate::TrackerCounts),
     #[allow(dead_code)]
     Error(String),
     Unknown,
@@ -206,6 +214,17 @@ impl Response {
                     leechers,
                     seeders,
                     addrs,
+                })
+            }
+            ACTION_SCRAPE => {
+                let (seeders, rest) = u32::parse_num(buf)?;
+                let (completed, rest) = u32::parse_num(rest)?;
+                let (leechers, rest) = u32::parse_num(rest)?;
+                buf = rest;
+                Response::Scrape(crate::TrackerCounts {
+                    seeders: Some(seeders.into()),
+                    completed: Some(completed.into()),
+                    leechers: Some(leechers.into()),
                 })
             }
             ACTION_ERROR => {
@@ -371,7 +390,7 @@ impl UdpTrackerClient {
             .context("sender dead")?;
         match &response {
             Response::Error(e) => {
-                anyhow::bail!("remote errored: {e}")
+                anyhow::bail!(crate::tracker_comms::TrackerFailure(e.clone()))
             }
             Response::Unknown => {
                 anyhow::bail!("remote replied with something we could not parse")
@@ -400,6 +419,18 @@ impl UdpTrackerClient {
             }
         }
         bail!("cant generate transaction id")
+    }
+
+    pub(crate) async fn scrape(
+        &self,
+        addr: SocketAddr,
+        hash: Id20,
+    ) -> anyhow::Result<crate::TrackerCounts> {
+        let id = self.get_connection_id(addr).await?;
+        match self.request(addr, Request::Scrape(id, hash)).await? {
+            Response::Scrape(counts) => Ok(counts),
+            _ => bail!("unexpected UDP scrape response"),
+        }
     }
 
     pub async fn announce(

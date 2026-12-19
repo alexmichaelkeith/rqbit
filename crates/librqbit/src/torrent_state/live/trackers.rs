@@ -23,6 +23,7 @@ struct TrackerStats {
     transfers: Arc<Transfers>,
     live: Arc<AtomicStats>,
     total: u64,
+    reports: Arc<parking_lot::RwLock<std::collections::BTreeMap<url::Url, crate::TrackerStatus>>>,
     private: Option<Arc<Mutex<PrivatePeers>>>,
 }
 
@@ -34,6 +35,22 @@ impl TorrentStatsProvider for TrackerStats {
             total_bytes: self.total,
             have_bytes: Some(self.live.have_bytes.load(Ordering::Acquire)),
             torrent_state: TrackerCommsStatsState::Live,
+        }
+    }
+
+    fn on_status(&self, url: &url::Url, mut status: crate::TrackerStatus) {
+        let mut reports = self.reports.write();
+        if let Some(old) = reports.get(url) {
+            status.counts.completed = status.counts.completed.or(old.counts.completed);
+            status.counts.seeders = status.counts.seeders.or(old.counts.seeders);
+            status.counts.leechers = status.counts.leechers.or(old.counts.leechers);
+        }
+        reports.insert(url.clone(), status);
+    }
+
+    fn on_scrape(&self, url: &url::Url, counts: crate::TrackerCounts) {
+        if let Some(status) = self.reports.write().get_mut(url) {
+            status.counts = counts;
         }
     }
 
@@ -55,6 +72,7 @@ impl TorrentStateLive {
             transfers: self.shared.transfers.clone(),
             live: self.stats.clone(),
             total: self.lengths.total_length(),
+            reports: self.shared.tracker_reports.clone(),
             private: self.private_peers.clone(),
         })
     }
@@ -69,6 +87,13 @@ impl TorrentStateLive {
             comms.start_tiers(tiers, private, self.cancellation_token.child_token())?;
         *self.trackers.lock() = Some(handle);
         Some(stream)
+    }
+
+    pub(crate) fn tracker_scrape(&self) -> Option<tracker_comms::TrackerScrape> {
+        self.trackers
+            .lock()
+            .as_ref()
+            .map(|handle| handle.scrape.clone())
     }
 
     pub(crate) fn take_trackers(&self) -> Option<TrackerHandle> {
@@ -98,6 +123,7 @@ mod tests {
         let stats = TrackerStats {
             private: Some(private.clone()),
             total: 100,
+            reports: Default::default(),
             live: Arc::default(),
             transfers: Arc::default(),
         };

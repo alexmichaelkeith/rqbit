@@ -1507,6 +1507,7 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                tracker_reports: Default::default(),
                 peer_limit: crate::limits::PeerLimit::new(
                     opts.peer_limit.or(self.peer_limit).unwrap_or(128),
                 ),

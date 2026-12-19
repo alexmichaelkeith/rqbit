@@ -48,3 +48,32 @@ pub async fn h_set_torrent_limits(
     torrent.set_limits(limits);
     Ok(Json(torrent.limits()))
 }
+
+pub async fn h_scrape_tracker(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    use crate::ScrapeError;
+    use axum::http::StatusCode;
+    let counts = state
+        .api
+        .mgr_handle(id)?
+        .scrape_tracker()
+        .await
+        .map_err(|err| match err {
+            ScrapeError::Inactive => (StatusCode::CONFLICT, "No active tracker"),
+            ScrapeError::Unsupported => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The active tracker has no scrape endpoint",
+            ),
+            ScrapeError::Timeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "The tracker did not respond in time",
+            ),
+            ScrapeError::Transport | ScrapeError::Response => (
+                StatusCode::BAD_GATEWAY,
+                "The tracker could not return peer counts",
+            ),
+        })?;
+    Ok(Json(counts))
+}
