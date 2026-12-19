@@ -1231,6 +1231,12 @@ impl Session {
         }))
         .await;
         self.checkpoint_transfers().await;
+        if self.bitv_factory.uses_clean_snapshots()
+            && let Some(store) = &self.persistence
+            && let Err(error) = store.save_clean(&torrents).await
+        {
+            warn!(%error, "could not save fast resume file stamps");
+        }
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1507,6 +1513,8 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                verified_resume: Default::default(),
+                resumed_clean: Default::default(),
                 tracker_reports: Default::default(),
                 peer_limit: crate::limits::PeerLimit::new(
                     opts.peer_limit.or(self.peer_limit).unwrap_or(128),
@@ -1522,6 +1530,7 @@ impl Session {
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
                     disable_trackers: opts.disable_trackers,
+                    clean_resume_enabled: self.bitv_factory.uses_clean_snapshots(),
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,

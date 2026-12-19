@@ -2,6 +2,15 @@ use crate::{api::TorrentIdOrHash, bitv::BitV, type_aliases::BF};
 
 #[async_trait::async_trait]
 pub trait BitVFactory: Send + Sync {
+    fn uses_clean_snapshots(&self) -> bool {
+        false
+    }
+    fn take_clean_snapshot(
+        &self,
+        _hash: librqbit_core::Id20,
+    ) -> Option<crate::session_persistence::resume::CleanResume> {
+        None
+    }
     async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>>;
     async fn clear(&self, id: TorrentIdOrHash) -> anyhow::Result<()>;
     async fn store_initial_check(

@@ -5,4 +5,4 @@ mod e2e_piece_requests;
 mod e2e_stream;
 mod piece_snapshot;
 pub mod test_util;
-mod tracker_lifecycle;
+pub(crate) mod tracker_lifecycle;

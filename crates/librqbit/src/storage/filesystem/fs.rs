@@ -95,7 +95,12 @@ impl TorrentStorage for FilesystemStorage {
         let f = &self.opened_files.get(file_id).context("no such file")?;
         #[cfg(windows)]
         f.try_mark_sparse()?;
-        Ok(f.lock_read()?.set_len(len)?)
+        let file = f.lock_read()?;
+        // ftruncate can update ctime even when the size is unchanged.
+        if file.metadata()?.len() != len {
+            file.set_len(len)?;
+        }
+        Ok(())
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {

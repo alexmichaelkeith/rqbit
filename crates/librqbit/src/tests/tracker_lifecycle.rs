@@ -12,7 +12,7 @@ use url::Url;
 use crate::{AddTorrent, AddTorrentOptions, ListenerOptions, Session, SessionOptions};
 
 // A single-file BEP 52 hybrid. Both hashes are over the three bytes "abc".
-fn metainfo(base: &str) -> Vec<u8> {
+pub(crate) fn metainfo(base: &str) -> Vec<u8> {
     let mut data = b"d8:announce".to_vec();
     let append = |data: &mut Vec<u8>, suffix: &str| {
         let url = format!("{base}/{suffix}");
@@ -35,7 +35,7 @@ fn metainfo(base: &str) -> Vec<u8> {
     data
 }
 
-fn isolated() -> SessionOptions {
+pub(crate) fn isolated() -> SessionOptions {
     SessionOptions {
         dht: None,
         listen: None,
@@ -479,6 +479,15 @@ async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp
     for enable_tcp in [true, false] {
         // Permit exactly one transport per client, both on the seed's advertised port.
         let dst = tempfile::tempdir()?;
+        let db = tempfile::tempdir()?;
+        let resume = || SessionOptions {
+            fastresume: true,
+            persistence: Some(crate::SessionPersistenceConfig::Json {
+                folder: Some(db.path().into()),
+            }),
+            disable_trackers: true,
+            ..isolated()
+        };
         let client = Session::new_with_opts(
             dst.path().into(),
             SessionOptions {
@@ -488,8 +497,7 @@ async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp
                     ..Default::default()
                 }),
                 encryption: EncryptionPolicy::Preferred,
-                disable_trackers: true,
-                ..isolated()
+                ..resume()
             },
         )
         .await?;
@@ -507,6 +515,15 @@ async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp
         timeout(Duration::from_secs(12), h.wait_until_completed()).await??;
         assert_eq!(std::fs::read(dst.path().join("test"))?, b"abc");
         client.stop().await;
+        // A newly completed transfer must flush its last verified piece
+        // before publishing a clean record, even with old handles alive.
+        let restored = Session::new_with_opts(dst.path().into(), resume()).await?;
+        let after = restored.get(h.info_hash().into()).context("restored")?;
+        after.wait_until_initialized().await?;
+        assert!(after.resumed_without_recheck());
+        assert!(after.stats().finished);
+        assert_eq!(after.transfer_totals().downloaded_bytes, 3);
+        restored.stop().await;
     }
     assert_eq!(handle.transfer_totals().uploaded_bytes, 6);
     seed.stop().await;
@@ -669,6 +686,102 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
         409
     );
     server.abort();
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_resume_skips_payload_and_rechecks_same_size_replacement() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let data = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let file = data.path().join("test");
+    std::fs::write(&file, b"abc")?;
+    let open = || {
+        Session::new_with_opts(
+            data.path().into(),
+            SessionOptions {
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                fastresume: true,
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let torrent = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("torrent")?;
+    torrent.wait_until_initialized().await?;
+    assert!(!torrent.resumed_without_recheck());
+    assert!(torrent.stats().finished);
+    let hash = torrent.info_hash();
+    session.stop().await;
+    drop(torrent);
+    drop(session);
+    let database = state.path().join("session.json");
+    let mut unclean = Vec::new();
+    for _ in 0..2 {
+        let session = open().await?;
+        let torrent = session.get(hash.into()).context("restored")?;
+        torrent.wait_until_initialized().await?;
+        assert!(torrent.resumed_without_recheck());
+        assert!(torrent.stats().finished);
+        // After restore an interrupted process must leave no clean stamp.
+        unclean = std::fs::read(&database)?;
+        let saved: serde_json::Value = serde_json::from_slice(&unclean)?;
+        assert!(
+            saved["torrents"][torrent.id().to_string()]
+                .get("clean")
+                .is_none()
+        );
+        session.stop().await;
+    }
+    std::fs::write(&database, unclean)?;
+    let session = open().await?;
+    let torrent = session
+        .get(hash.into())
+        .context("restored after interruption")?;
+    torrent.wait_until_initialized().await?;
+    assert!(!torrent.resumed_without_recheck());
+    assert!(torrent.stats().finished);
+    session.stop().await;
+    drop(torrent);
+    drop(session);
+
+    // Changing just the bitfield must also invalidate the receipt.
+    std::fs::write(state.path().join(format!("{hash:?}.bitv")), [0u8])?;
+    let session = open().await?;
+    let torrent = session
+        .get(hash.into())
+        .context("restored after bitfield damage")?;
+    torrent.wait_until_initialized().await?;
+    assert!(!torrent.resumed_without_recheck());
+    assert!(torrent.stats().finished);
+    session.stop().await;
+    drop(torrent);
+    drop(session);
+
+    let different = data.path().join("other");
+    std::fs::write(&different, b"xyz")?;
+    std::fs::rename(different, &file)?;
+    let session = open().await?;
+    let torrent = session
+        .get(hash.into())
+        .context("restored after replacement")?;
+    torrent.wait_until_initialized().await?;
+    assert!(!torrent.resumed_without_recheck());
+    assert_eq!(torrent.stats().progress_bytes, 0);
     session.stop().await;
     Ok(())
 }

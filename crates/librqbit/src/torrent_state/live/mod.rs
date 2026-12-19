@@ -911,6 +911,7 @@ impl TorrentStateLive {
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
+            crate::session_persistence::resume::CleanResume::refresh(&self.shared, idx, file_info);
             let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
 

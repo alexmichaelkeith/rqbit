@@ -144,6 +144,7 @@ pub(crate) struct ManagedTorrentLocked {
 #[derive(Default)]
 pub(crate) struct ManagedTorrentOptions {
     pub disable_trackers: bool,
+    pub clean_resume_enabled: bool,
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
@@ -219,6 +220,9 @@ pub struct ManagedTorrentShared {
     pub trackers: HashSet<url::Url>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
+    pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
+    pub(crate) verified_resume:
+        parking_lot::Mutex<Option<crate::session_persistence::resume::CleanResume>>,
     pub(crate) tracker_reports:
         Arc<RwLock<std::collections::BTreeMap<url::Url, crate::TrackerStatus>>>,
     pub(crate) peer_limit: Arc<PeerLimit>,
@@ -300,6 +304,11 @@ impl ManagedTorrent {
             .and_then(|live| live.tracker_scrape())
             .ok_or(crate::ScrapeError::Inactive)?;
         scrape.scrape().await
+    }
+
+    /// True after a clean JSON fast-resume that did not read any payload.
+    pub fn resumed_without_recheck(&self) -> bool {
+        self.shared.resumed_clean.load(Ordering::Acquire)
     }
 
     pub fn id(&self) -> TorrentId {

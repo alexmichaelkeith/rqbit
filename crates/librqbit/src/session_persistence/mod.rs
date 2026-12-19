@@ -1,6 +1,7 @@
 pub mod json;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub(crate) mod resume;
 
 use std::{collections::HashSet, path::PathBuf};
 
@@ -32,6 +33,8 @@ pub struct SerializedTorrent {
     is_paused: bool,
     #[serde(default)]
     totals: crate::TransferTotals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clean: Option<resume::CleanResume>,
 }
 
 impl SerializedTorrent {
@@ -78,6 +81,10 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
         &self,
         snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
     ) -> anyhow::Result<()>;
+    async fn save_clean(&self, _torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn next_id(&self) -> anyhow::Result<TorrentId>;
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()>;
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()>;

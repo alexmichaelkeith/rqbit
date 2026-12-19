@@ -12,27 +12,35 @@ pub trait BitV: Send + Sync {
     fn into_dyn(self) -> Box<dyn BitV>;
     fn as_bytes(&self) -> &[u8];
     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()>;
+    /// JSON resume may only publish a clean record after this succeeds.
+    fn finish_writes(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
 }
 
 pub type BoxBitV = Box<dyn BitV>;
 
 struct DiskFlushRequest {
     snapshot: BitBox<u8, Msb0>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 pub struct DiskBackedBitV {
     bv: BitBox<u8, Msb0>,
+    modified: bool,
     flush_tx: tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>,
 }
 
 impl Drop for DiskBackedBitV {
     fn drop(&mut self) {
-        if self
-            .flush_tx
-            .send(DiskFlushRequest {
-                snapshot: self.bv.clone(),
-            })
-            .is_err()
+        if self.modified
+            && self
+                .flush_tx
+                .send(DiskFlushRequest {
+                    snapshot: self.bv.clone(),
+                    done: None,
+                })
+                .is_err()
         {
             tracing::warn!("error flushing bitv on drop: flusher task is dead")
         }
@@ -70,7 +78,9 @@ impl DiskBackedBitV {
                     let Some(mut req) = rx.recv().await else {
                         break;
                     };
-                    while let Ok(r) = rx.try_recv() {
+                    while req.done.is_none()
+                        && let Ok(r) = rx.try_recv()
+                    {
                         req = r;
                     }
 
@@ -92,13 +102,19 @@ impl DiskBackedBitV {
                         .await
                     {
                         tracing::error!(?filename, "error fsyncing bitv: {e:#}");
+                    } else if let Some(done) = req.done {
+                        let _ = done.send(());
                     }
                 }
 
                 Ok::<_, anyhow::Error>(())
             },
         );
-        Ok(Self { bv, flush_tx: tx })
+        Ok(Self {
+            bv,
+            modified: false,
+            flush_tx: tx,
+        })
     }
 }
 
@@ -131,6 +147,7 @@ impl BitV for DiskBackedBitV {
     }
 
     fn as_slice_mut(&mut self) -> &mut BitSlice<u8, Msb0> {
+        self.modified = true;
         self.bv.as_mut_bitslice()
     }
 
@@ -139,10 +156,29 @@ impl BitV for DiskBackedBitV {
     }
 
     fn flush(&mut self, _flush_async: bool) -> anyhow::Result<()> {
+        self.modified = true;
         let req = DiskFlushRequest {
             snapshot: self.bv.clone(),
+            done: None,
         };
         self.flush_tx.send(req).context("flusher task is dead")
+    }
+
+    fn finish_writes(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let (done, rx) = tokio::sync::oneshot::channel();
+        // A clean seed has no writes to drain. On shutdown do not enqueue
+        // a second, stale snapshot when a handle eventually gets dropped.
+        if std::mem::take(&mut self.modified) {
+            self.flush_tx
+                .send(DiskFlushRequest {
+                    snapshot: self.bv.clone(),
+                    done: Some(done),
+                })
+                .ok()?;
+        } else {
+            let _ = done.send(());
+        }
+        Some(rx)
     }
 
     fn into_dyn(self) -> Box<dyn BitV> {
@@ -165,6 +201,10 @@ impl BitV for Box<dyn BitV> {
 
     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()> {
         (**self).flush(flush_async)
+    }
+
+    fn finish_writes(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        (**self).finish_writes()
     }
 
     fn into_dyn(self) -> Box<dyn BitV> {

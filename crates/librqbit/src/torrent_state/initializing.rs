@@ -88,6 +88,7 @@ impl TorrentStateInitializing {
         bitv_factory: &dyn BitVFactory,
         have_pieces: Option<Box<dyn BitV>>,
     ) -> Option<Box<dyn BitV>> {
+        let clean = bitv_factory.take_clean_snapshot(self.shared.info_hash);
         let hp = have_pieces?;
         let actual = hp.as_bytes().len();
         let expected = self.metadata.lengths().piece_bitfield_bytes();
@@ -97,6 +98,27 @@ impl TorrentStateInitializing {
                 expected,
                 "the bitfield loaded isn't of correct length, ignoring it, will do full check"
             );
+            return None;
+        }
+
+        if self.shared.options.clean_resume_enabled {
+            let clean = clean?;
+            let current = self
+                .shared
+                .spawner
+                .block_in_place_with_semaphore(|| {
+                    crate::session_persistence::resume::CleanResume::capture(
+                        &self.shared,
+                        &self.metadata,
+                        hp.as_ref(),
+                    )
+                })
+                .await?;
+            if current == clean {
+                self.shared.resumed_clean.store(true, Ordering::Release);
+                *self.shared.verified_resume.lock() = Some(current);
+                return Some(hp);
+            }
             return None;
         }
 
@@ -154,7 +176,7 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
-                    if fo.check_piece(piece_id).is_err() {
+                    if !matches!(fo.check_piece(piece_id), Ok(true)) {
                         return true;
                     }
 
@@ -187,6 +209,8 @@ impl TorrentStateInitializing {
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
+        self.shared.resumed_clean.store(false, Ordering::Release);
+        self.shared.verified_resume.lock().take();
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
             .shared
@@ -292,6 +316,21 @@ impl TorrentStateInitializing {
             })
             .await?;
 
+        if self.shared.options.clean_resume_enabled && self.shared.verified_resume.lock().is_none()
+        {
+            let verified = self
+                .shared
+                .spawner
+                .block_in_place_with_semaphore(|| {
+                    crate::session_persistence::resume::CleanResume::capture(
+                        &self.shared,
+                        &self.metadata,
+                        chunk_tracker.get_have_pieces(),
+                    )
+                })
+                .await;
+            *self.shared.verified_resume.lock() = verified;
+        }
         let paused = TorrentStatePaused {
             shared: self.shared.clone(),
             metadata: self.metadata.clone(),
@@ -300,5 +339,56 @@ impl TorrentStateInitializing {
             streams: Arc::new(Default::default()),
         };
         Ok(paused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AddTorrent, AddTorrentOptions, Session,
+        bitv_factory::NonPersistentBitVFactory,
+        tests::tracker_lifecycle::{isolated, metainfo},
+    };
+
+    #[tokio::test]
+    async fn fastresume_rejects_successful_reads_with_wrong_digest() -> anyhow::Result<()> {
+        crate::tests::test_util::setup_test_logging();
+        let dir = tempfile::tempdir()?;
+        // The single-piece fixture expects "abc". The file is readable, but wrong.
+        std::fs::write(dir.path().join("test"), b"xyz")?;
+        let session = Session::new_with_opts(dir.path().into(), isolated()).await?;
+        let h = session
+            .add_torrent(
+                AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    paused: true,
+                    disable_trackers: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("handle")?;
+        h.wait_until_initialized().await?;
+        let paused = h.with_state_mut(|s| s.take().assert_paused());
+        let init = TorrentStateInitializing::new(
+            paused.shared,
+            paused.metadata,
+            None,
+            paused.files,
+            false,
+        );
+        let claimed = BF::from_boxed_slice(vec![0x80].into_boxed_slice());
+        let factory = NonPersistentBitVFactory {};
+        assert!(
+            init.validate_fastresume(&factory, Some(Box::new(claimed)))
+                .await
+                .is_none()
+        );
+        drop(init);
+        session.stop().await;
+        Ok(())
     }
 }

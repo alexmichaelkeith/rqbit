@@ -30,6 +30,7 @@ pub struct JsonSessionPersistenceStore {
     output_folder: PathBuf,
     db_filename: PathBuf,
     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
+    clean: parking_lot::Mutex<HashMap<Id20, super::resume::CleanResume>>,
     spawner: BlockingSpawner,
 }
 
@@ -48,7 +49,7 @@ impl JsonSessionPersistenceStore {
                 format!("couldn't create directory {output_folder:?} for session storage")
             })?;
 
-        let db = match tokio::fs::File::open(&db_filename).await {
+        let mut db: SerializedSessionDatabase = match tokio::fs::File::open(&db_filename).await {
             Ok(f) => {
                 let mut buf = Vec::new();
                 let mut rdr = tokio::io::BufReader::new(f);
@@ -62,7 +63,15 @@ impl JsonSessionPersistenceStore {
             }
         };
 
+        // Clean snapshots are single use. store() persists the cleared
+        // record before the first live peer can write to this torrent.
+        let clean = db
+            .torrents
+            .values_mut()
+            .filter_map(|t| Some((t.info_hash, t.clean.take()?)))
+            .collect();
         Ok(Self {
+            clean: parking_lot::Mutex::new(clean),
             db_filename,
             output_folder,
             db_content: tokio::sync::RwLock::new(db),
@@ -106,6 +115,7 @@ impl JsonSessionPersistenceStore {
             .with_context(|| format!("error writing {tmp_filename:?}"))?;
         trace!(?tmp_filename, "wrote to temp file");
 
+        tmp.flush().await?;
         tokio::fs::rename(&tmp_filename, &self.db_filename)
             .await
             .context("error renaming persistence file")?;
@@ -148,6 +158,7 @@ impl JsonSessionPersistenceStore {
             only_files: torrent.only_files().clone(),
             is_paused: torrent.is_paused(),
             totals: torrent.transfer_totals(),
+            clean: None,
             output_folder: torrent.shared().options.output_folder.clone(),
         };
 
@@ -187,6 +198,13 @@ impl JsonSessionPersistenceStore {
 
 #[async_trait::async_trait]
 impl BitVFactory for JsonSessionPersistenceStore {
+    fn uses_clean_snapshots(&self) -> bool {
+        true
+    }
+    fn take_clean_snapshot(&self, hash: Id20) -> Option<super::resume::CleanResume> {
+        self.clean.lock().remove(&hash)
+    }
+
     async fn load(&self, id: TorrentIdOrHash) -> anyhow::Result<Option<Box<dyn BitV>>> {
         let h = self.to_hash(id).await?;
         let filename = self.bitv_filename(&h);
@@ -229,6 +247,7 @@ impl BitVFactory for JsonSessionPersistenceStore {
         tokio::io::copy(&mut b.as_raw_slice(), &mut dst)
             .await
             .context("error writing bitslice to {filename:?}")?;
+        dst.flush().await?;
         tokio::fs::rename(&tmp_filename, &filename)
             .await
             .with_context(|| format!("error renaming {tmp_filename:?} to {filename:?}"))?;
@@ -268,6 +287,39 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
             self.flush().await?;
         }
         Ok(())
+    }
+
+    async fn save_clean(&self, torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
+        // Drain all modified bitfields concurrently. No torrent or database
+        // guard is held while waiting for disk writes.
+        let writes = torrents.iter().filter_map(|torrent| {
+            torrent.with_state_mut(|state| {
+                let crate::ManagedTorrentState::Paused(paused) = state else {
+                    return None;
+                };
+                let have = paused.chunk_tracker.get_have_pieces_mut();
+                let done = have.finish_writes()?;
+                let mut snapshot = torrent.shared.verified_resume.lock().take()?;
+                snapshot.seal(&torrent.shared, have);
+                Some(async move {
+                    done.await.ok()?;
+                    Some((torrent, snapshot))
+                })
+            })
+        });
+        let snapshots = futures::future::join_all(writes).await;
+        {
+            let mut db = self.db_content.write().await;
+            for (torrent, snapshot) in snapshots.into_iter().flatten() {
+                if let Some(record) = db.torrents.get_mut(&torrent.id())
+                    && record.info_hash == torrent.info_hash()
+                    && torrent.with_state(|s| matches!(s, crate::ManagedTorrentState::Paused(_)))
+                {
+                    record.clean = Some(snapshot);
+                }
+            }
+        }
+        self.flush().await
     }
 
     async fn next_id(&self) -> anyhow::Result<TorrentId> {
