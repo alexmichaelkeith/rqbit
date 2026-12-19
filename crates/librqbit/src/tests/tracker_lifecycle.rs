@@ -1928,3 +1928,118 @@ async fn private_tracker_redirect_cannot_leave_the_announced_origin() -> anyhow:
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks_proxy_routes_tracker_and_peer_tcp_without_direct_udp_fallback() -> anyhow::Result<()>
+{
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UdpSocket;
+    super::test_util::setup_test_logging();
+
+    // Every target is a local trap. The proxy emulates both the tracker and
+    // peer, without opening any connection to either destination.
+    let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target = tcp.local_addr()?;
+    let proxy_url = format!("socks5h://{}", proxy.local_addr()?);
+    let server = tokio::spawn(async move {
+        for event in [None, Some("started"), Some("stopped")] {
+            let (mut socket, _) = proxy.accept().await?;
+            let mut head = [0; 2];
+            socket.read_exact(&mut head).await?;
+            assert_eq!(head[0], 5);
+            let mut methods = vec![0; usize::from(head[1])];
+            socket.read_exact(&mut methods).await?;
+            assert!(methods.contains(&0));
+            socket.write_all(&[5, 0]).await?;
+            let mut request = [0; 4];
+            socket.read_exact(&mut request).await?;
+            assert_eq!(&request[..3], &[5, 1, 0]);
+            match request[3] {
+                1 => {
+                    let mut ip = [0; 4];
+                    socket.read_exact(&mut ip).await?;
+                    assert_eq!(ip, Ipv4Addr::LOCALHOST.octets());
+                }
+                3 => {
+                    let mut name = vec![0; socket.read_u8().await? as usize];
+                    socket.read_exact(&mut name).await?;
+                    assert_eq!(&name, b"127.0.0.1");
+                }
+                _ => anyhow::bail!("wrong SOCKS address type"),
+            }
+            assert_eq!(socket.read_u16().await?, target.port());
+            socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await?;
+            let Some(event) = event else { continue };
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert!(line.starts_with("GET /announce?"));
+            assert!(line.contains(&format!("event={event}")));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = "d8:intervali3600e5:peers0:e";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(response.as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            connect: Some(crate::ConnectionOptions {
+                proxy_url: Some(proxy_url),
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    assert!(!session.connector.supports_holepunch());
+    let (kind, _, _) = timeout(
+        Duration::from_secs(3),
+        session.connector.connect(target, false),
+    )
+    .await??;
+    assert!(matches!(kind, crate::stream_connect::ConnectionKind::Socks));
+    let mut data = metainfo(&format!("http://{target}"));
+    let info = data.windows(6).position(|s| s == b"4:info").unwrap();
+    let h = format!("http://{target}/announce");
+    let u = format!("udp://{}/announce", udp.local_addr()?);
+    let list = format!("d13:announce-listll{}:{u}el{}:{h}ee", u.len(), h.len());
+    data.splice(..info, list.bytes());
+    let t = session
+        .add_torrent(AddTorrent::from_bytes(data), None)
+        .await?
+        .into_handle()
+        .context("torrent")?;
+    timeout(Duration::from_secs(4), async {
+        while t.stats().trackers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(t.stats().trackers[0].endpoint, format!("http://{target}"));
+    session.stop().await;
+    timeout(Duration::from_secs(3), server).await???;
+    assert!(
+        timeout(Duration::from_millis(100), tcp.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(100), udp.recv_from(&mut [0; 128]))
+            .await
+            .is_err()
+    );
+    Ok(())
+}

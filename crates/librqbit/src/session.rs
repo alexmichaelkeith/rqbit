@@ -736,6 +736,23 @@ struct InternalAddResult {
     name: Option<String>,
 }
 
+/// Resolve mutually exclusive network settings before starting *any* task.
+/// The SOCKS connector only supports TCP CONNECT. Direct peer listeners,
+/// discovery and UDP tracker requests would bypass that proxy.
+fn prepare_proxy(opts: &mut SessionOptions) -> anyhow::Result<Option<SocksProxyConfig>> {
+    let Some(url) = opts.connect.as_ref().and_then(|c| c.proxy_url.as_deref()) else {
+        return Ok(None);
+    };
+    if opts.bind_device_name.is_some() {
+        bail!("SOCKS proxy cannot be combined with a bound network device");
+    }
+    let config = SocksProxyConfig::parse(url).context("invalid SOCKS proxy configuration")?;
+    opts.listen = None;
+    opts.dht = None;
+    opts.disable_local_service_discovery = true;
+    Ok(Some(config))
+}
+
 impl Session {
     /// Create a new session with default options.
     /// The passed in folder will be used as a default unless overridden per torrent.
@@ -761,6 +778,7 @@ impl Session {
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
             let seed_rules = std::mem::take(&mut opts.seed_rules).normalized()?;
+            let proxy_config = prepare_proxy(&mut opts)?;
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -890,17 +908,6 @@ impl Session {
             };
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
-            if bind_device.is_some() && proxy_url.is_some() {
-                bail!("SOCKS proxy cannot be combined with a bound network device");
-            }
-            let proxy_config = match proxy_url {
-                Some(pu) => Some(
-                    SocksProxyConfig::parse(pu)
-                        .with_context(|| format!("error parsing proxy url {pu}"))?,
-                ),
-                None => None,
-            };
-
             let client_name_and_version = opts
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
@@ -908,7 +915,7 @@ impl Session {
             let http_builder = || -> anyhow::Result<reqwest::ClientBuilder> {
                 let builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating socks5 proxy for HTTP")?;
+                        .map_err(|_| anyhow::anyhow!("invalid SOCKS proxy for HTTP"))?;
                     reqwest::Client::builder().proxy(proxy)
                 } else {
                     #[allow(unused_mut)]
@@ -1999,6 +2006,11 @@ impl Session {
         if !private {
             tiers.extend(self.trackers.iter().cloned().map(|url| vec![url]));
         }
+        if self.connector.uses_proxy() {
+            for tier in &mut tiers {
+                tier.retain(|url| url.scheme() != "udp");
+            }
+        }
         let comms = Arc::new(TrackerComms::new(
             shared.info_hash,
             self.peer_id,
@@ -2027,6 +2039,9 @@ impl Session {
             trackers.clear();
         } else {
             trackers.extend(self.trackers.iter().cloned());
+        }
+        if self.connector.uses_proxy() {
+            trackers.retain(|url| url.scheme() != "udp");
         }
         let tracker_rx = TrackerComms::start_with_options(
             info_hash,
@@ -2281,6 +2296,29 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn socks_proxy_policy_precedes_all_listeners_and_discovery() -> anyhow::Result<()> {
+        let mut opts = super::SessionOptions {
+            connect: Some(super::ConnectionOptions {
+                proxy_url: Some("socks5h://[::1]:9000".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(opts.listen.is_some() && opts.dht.is_some());
+        let proxy = super::prepare_proxy(&mut opts)?.unwrap();
+        assert_eq!(proxy.host, "::1");
+        assert!(
+            opts.listen.is_none() && opts.dht.is_none() && opts.disable_local_service_discovery
+        );
+        opts.bind_device_name = Some("unavailable".into());
+        assert!(super::prepare_proxy(&mut opts).is_err());
+        opts.bind_device_name = None;
+        opts.connect.as_mut().unwrap().proxy_url = Some("socks5://127.0.0.1:0".into());
+        assert!(super::prepare_proxy(&mut opts).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn discovery_port_updates_drop_old_sources_and_keep_peer_delivery() {
         use futures::StreamExt;

@@ -36,8 +36,9 @@ impl std::fmt::Display for ConnectionKind {
 }
 
 pub struct ConnectionOptions {
-    // socks5://[username:password@]host:port
-    // If set, all outgoing connections will go through the proxy over TCP.
+    /// SOCKS5 or SOCKS5H proxy. Peer and HTTP traffic use TCP CONNECT.
+    /// This disables peer listeners, UDP trackers, DHT, LSD and holepunch.
+    /// SOCKS5H also resolves remote HTTP hostnames through the proxy.
     pub proxy_url: Option<String>,
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
@@ -54,14 +55,14 @@ impl Default for ConnectionOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SocksProxyConfig {
     pub host: String,
     pub port: u16,
     pub username_password: Option<(String, String)>,
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Clone)]
 pub(crate) struct StreamConnectorArgs {
     pub encryption: crate::EncryptionPolicy,
     pub enable_tcp: bool,
@@ -69,6 +70,12 @@ pub(crate) struct StreamConnectorArgs {
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
+}
+
+impl std::fmt::Debug for SocksProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksProxyConfig").finish_non_exhaustive()
+    }
 }
 
 impl SocksProxyConfig {
@@ -79,13 +86,23 @@ impl SocksProxyConfig {
             "socks5" | "socks5h" => {}
             other => anyhow::bail!("unsupported proxy URL scheme \"{other}\""),
         }
-        let host = url.host_str().context("missing host")?;
-        let port = url.port().context("missing port")?;
-        let up = url
-            .password()
-            .map(|p| (url.username().to_owned(), p.to_owned()));
+        let host = match url.host().context("missing host")? {
+            url::Host::Ipv6(ip) => ip.to_string(),
+            host => host.to_string(),
+        };
+        let port = url
+            .port()
+            .filter(|&port| port != 0)
+            .context("missing or zero proxy port")?;
+        let up = if let Some(password) = url.password() {
+            let user = urlencoding::decode(url.username()).context("invalid proxy username")?;
+            let password = urlencoding::decode(password).context("invalid proxy password")?;
+            Some((user.into_owned(), password.into_owned()))
+        } else {
+            None
+        };
         Ok(Self {
-            host: host.to_owned(),
+            host,
             port,
             username_password: up,
         })
@@ -214,6 +231,10 @@ impl StreamConnector {
 
     pub fn stats(&self) -> &ConnectStatsAtomic {
         &self.stats
+    }
+
+    pub(crate) fn uses_proxy(&self) -> bool {
+        self.proxy_config.is_some()
     }
 
     pub(crate) fn supports_holepunch(&self) -> bool {

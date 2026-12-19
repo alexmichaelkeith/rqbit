@@ -265,7 +265,7 @@ struct Opts {
     /// If set will use socks5 proxy for all outgoing connections.
     /// The format is socks5://[username:password@]host:port (socks5h:// also supported).
     ///
-    /// You may also want to disable incoming connections via --disable-tcp-listen.
+    /// Disables peer listeners, UDP trackers, holepunch, DHT and local discovery.
     #[arg(long, env = "RQBIT_SOCKS_PROXY_URL")]
     socks_url: Option<String>,
 
@@ -1005,8 +1005,13 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
             }
             sopts.persistence = None;
 
-            if sopts.listen.is_none() {
-                anyhow::bail!("you disabled all listeners, can't share");
+            if sopts.listen.is_none()
+                || sopts
+                    .connect
+                    .as_ref()
+                    .is_some_and(|c| c.proxy_url.is_some())
+            {
+                anyhow::bail!("sharing requires a direct peer listener");
             }
 
             let trackers = sopts
