@@ -288,6 +288,7 @@ pub struct ManagedTorrentShared {
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
     pub(crate) web_seeds: Vec<url::Url>,
+    pub(crate) file_priorities: parking_lot::RwLock<Vec<crate::FilePriority>>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
     pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
@@ -432,6 +433,10 @@ impl ManagedTorrent {
 
     pub fn info_hash(&self) -> Id20 {
         self.shared.info_hash
+    }
+
+    pub fn file_priorities(&self) -> Vec<crate::FilePriority> {
+        self.shared.file_priorities.read().clone()
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {

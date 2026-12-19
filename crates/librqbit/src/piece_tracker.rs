@@ -102,6 +102,7 @@ pub struct PieceTracker {
     verifying: HashSet<ValidPieceIndex>,
     availability: Vec<u32>,
     rarity: Option<Rarity>,
+    priorities: std::sync::Arc<[crate::FilePriority]>,
     picked_first: bool,
 }
 
@@ -113,6 +114,7 @@ impl PieceTracker {
         Self {
             availability: vec![0; chunks.get_lengths().total_pieces() as usize],
             rarity: None,
+            priorities: Default::default(),
             picked_first: chunks.get_hns().have_bytes != 0,
             chunks,
             inflight: HashMap::new(),
@@ -170,6 +172,23 @@ impl PieceTracker {
             && !self.chunks.chunk_received(chunk)
     }
 
+    pub(crate) fn set_file_priorities(&mut self, files: &FileInfos, ranks: &[crate::FilePriority]) {
+        self.rarity = None;
+        if ranks.iter().all(|r| *r == crate::FilePriority::Normal) {
+            self.priorities = Default::default();
+            return;
+        }
+        let mut priorities = vec![crate::FilePriority::Low; self.availability.len()];
+        for (file, &rank) in files.iter().zip(ranks) {
+            if !file.attrs.padding && file.len != 0 {
+                for value in &mut priorities[file.piece_range_usize()] {
+                    *value = rank.max(*value);
+                }
+            }
+        }
+        self.priorities = priorities.into();
+    }
+
     /// Respect explicit queue order before ordinary picking. When stealing,
     /// notify the previous owner after releasing the torrent and peer locks.
     pub fn acquire_piece<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>) -> AcquireResult
@@ -195,6 +214,7 @@ impl PieceTracker {
             let index = self.rarity.get_or_insert_with(|| {
                 Rarity::new(
                     &self.availability,
+                    self.priorities.clone(),
                     self.chunks
                         .iter_queued_pieces(req.file_priorities, req.file_infos)
                         .filter(|p| !self.inflight.contains_key(p) && !self.verifying.contains(p)),
@@ -208,7 +228,7 @@ impl PieceTracker {
             // without allocating a list of all outstanding pieces.
             let mut rng = rand::rng();
             let mut best = None;
-            let mut rarity = u32::MAX;
+            let mut rarity = (std::cmp::Reverse(crate::FilePriority::Low), u32::MAX);
             let mut ties = 0u64;
             for piece in self
                 .chunks
@@ -219,6 +239,12 @@ impl PieceTracker {
                 } else {
                     0
                 };
+                let rank = self
+                    .priorities
+                    .get(piece.get_usize())
+                    .copied()
+                    .unwrap_or_default();
+                let count = (std::cmp::Reverse(rank), count);
                 if count > rarity
                     || !(req.peer_has_piece)(piece)
                     || self.inflight.contains_key(&piece)
@@ -501,6 +527,53 @@ mod tests {
 
     fn make_default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
         (0..file_infos.len()).collect()
+    }
+
+    #[test]
+    fn file_priorities_rank_random_start_and_cached_picker_after_streams() {
+        use crate::FilePriority::*;
+        let mut files = make_test_file_infos(4);
+        let file = files.pop().unwrap();
+        for i in 0..4 {
+            files.push(crate::file_info::FileInfo {
+                relative_filename: format!("{i}").into(),
+                offset_in_torrent: file.len / 4 * i as u64,
+                len: file.len / 4,
+                piece_range: i..i + 1,
+                attrs: Default::default(),
+            });
+        }
+        let have = BF::from_boxed_slice(vec![0u8].into_boxed_slice());
+        let selected = BF::from_boxed_slice(vec![0xf0u8].into_boxed_slice());
+        let lengths = Lengths::new(4 * 16384, 16384).unwrap();
+        let mut tracker = PieceTracker::new(
+            ChunkTracker::new(have.into_dyn(), selected, lengths, &files).unwrap(),
+        );
+        let ids = make_default_file_priorities(&files);
+        let choose = |tracker: &mut PieceTracker, stream: Option<u32>| {
+            let lengths = *tracker.chunks.get_lengths();
+            let result = tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                priority_pieces: stream
+                    .and_then(|i| lengths.validate_piece_index(i))
+                    .into_iter(),
+                file_priorities: &ids,
+                file_infos: &files,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+            });
+            let AcquireResult::Reserved(p) = result else {
+                panic!("expected reserved")
+            };
+            p.get()
+        };
+        tracker.set_file_priorities(&files, &[Low, Normal, High, Maximum]);
+        assert_eq!(choose(&mut tracker, None), 3);
+        assert_eq!(choose(&mut tracker, Some(0)), 0);
+        assert_eq!(choose(&mut tracker, None), 2);
+        tracker.set_file_priorities(&files, &[Low, Maximum, Normal, High]);
+        assert_eq!(choose(&mut tracker, None), 1);
     }
 
     #[test]

@@ -5,14 +5,20 @@ use super::ValidPieceIndex;
 use rand::RngExt;
 
 pub(super) struct Rarity {
-    by_count: Vec<Vec<ValidPieceIndex>>,
+    by_priority: [Vec<Vec<ValidPieceIndex>>; 4],
+    priorities: std::sync::Arc<[crate::FilePriority]>,
     position: Vec<u32>,
 }
 
 impl Rarity {
-    pub(super) fn new(availability: &[u32], pieces: impl Iterator<Item = ValidPieceIndex>) -> Self {
+    pub(super) fn new(
+        availability: &[u32],
+        priorities: std::sync::Arc<[crate::FilePriority]>,
+        pieces: impl Iterator<Item = ValidPieceIndex>,
+    ) -> Self {
         let mut this = Self {
-            by_count: Vec::new(),
+            by_priority: Default::default(),
+            priorities,
             position: vec![u32::MAX; availability.len()],
         };
         for piece in pieces {
@@ -25,10 +31,16 @@ impl Rarity {
 
     pub(super) fn insert(&mut self, piece: ValidPieceIndex, count: u32) {
         let count = count as usize;
-        if count >= self.by_count.len() {
-            self.by_count.resize_with(count + 1, Vec::new);
+        let rank = self
+            .priorities
+            .get(piece.get_usize())
+            .copied()
+            .unwrap_or_default();
+        let by_count = &mut self.by_priority[rank as usize];
+        if count >= by_count.len() {
+            by_count.resize_with(count + 1, Vec::new);
         }
-        let bucket = &mut self.by_count[count];
+        let bucket = &mut by_count[count];
         self.position[piece.get_usize()] = bucket.len() as u32;
         bucket.push(piece);
     }
@@ -38,7 +50,12 @@ impl Rarity {
         if pos == u32::MAX {
             return false;
         }
-        let bucket = &mut self.by_count[count as usize];
+        let rank = self
+            .priorities
+            .get(piece.get_usize())
+            .copied()
+            .unwrap_or_default();
+        let bucket = &mut self.by_priority[rank as usize][count as usize];
         bucket.swap_remove(pos as usize);
         if let Some(moved) = bucket.get(pos as usize) {
             self.position[moved.get_usize()] = pos;
@@ -54,7 +71,7 @@ impl Rarity {
         available: impl Fn(ValidPieceIndex) -> bool,
     ) -> Option<ValidPieceIndex> {
         let mut rng = rand::rng();
-        for bucket in &self.by_count {
+        for bucket in self.by_priority.iter().rev().flatten() {
             if bucket.is_empty() {
                 continue;
             }
@@ -77,6 +94,7 @@ mod tests {
         let piece = |i| lengths.validate_piece_index(i).unwrap();
         let mut order = Rarity::new(
             &[2, 1, 2],
+            Default::default(),
             [piece(0), piece(1), piece(1), piece(2)].into_iter(),
         );
         assert_eq!(order.choose(|_| true), Some(piece(1)));

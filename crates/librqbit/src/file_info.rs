@@ -50,3 +50,45 @@ mod tests {
         assert_eq!(it(0..4), vec![0, 3, 1, 2]);
     }
 }
+
+/// Scheduling order for ordinary downloads. File selection remains independent
+/// so that streams can still read an unselected file.
+#[derive(
+    Debug,
+    Copy,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Maximum,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Expected {expected} file priorities, received {received}")]
+pub struct FilePriorityError {
+    pub expected: usize,
+    pub received: usize,
+}
+
+impl FilePriority {
+    pub(crate) fn validate(levels: &[Self], expected: usize) -> Result<(), FilePriorityError> {
+        if levels.len() != expected {
+            return Err(FilePriorityError {
+                expected,
+                received: levels.len(),
+            });
+        }
+        Ok(())
+    }
+}

@@ -109,3 +109,30 @@ pub async fn h_force_recheck(
         })?;
     Ok((axum::http::StatusCode::ACCEPTED, Json(EmptyJsonResponse {})))
 }
+
+pub async fn h_get_file_priorities(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.mgr_handle(id)?.file_priorities()))
+}
+
+pub async fn h_update_file_priorities(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+    Json(levels): Json<Vec<crate::FilePriority>>,
+) -> Result<impl IntoResponse> {
+    let torrent = state.api.mgr_handle(id)?;
+    state
+        .api
+        .session()
+        .update_file_priorities(&torrent, levels)
+        .await
+        .map_err(|_| {
+            (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "Send one priority per file",
+            )
+        })?;
+    Ok(Json(torrent.file_priorities()))
+}

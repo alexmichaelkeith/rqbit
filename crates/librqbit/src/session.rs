@@ -384,6 +384,9 @@ pub struct AddTorrentOptions {
     /// be enabled in order to resume/seed the torrent.
     #[serde(default)]
     pub overwrite: bool,
+    /// Initial priorities, one per entry in metadata.file_infos (including padding).
+    #[serde(default)]
+    pub file_priorities: Option<Vec<crate::FilePriority>>,
     /// Only list the files in the torrent without starting it.
     #[serde(default)]
     pub list_only: bool,
@@ -1539,6 +1542,11 @@ impl Session {
                 resolved.metadata
             }
         };
+        let file_priorities = opts
+            .file_priorities
+            .take()
+            .unwrap_or_else(|| vec![crate::FilePriority::Normal; metadata.file_infos.len()]);
+        crate::FilePriority::validate(&file_priorities, metadata.file_infos.len())?;
         let private = metadata.info.info().private;
         let web_seeds = if private {
             vec![]
@@ -1640,6 +1648,7 @@ impl Session {
                 alternate_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                file_priorities: parking_lot::RwLock::new(file_priorities),
                 web_seeds,
                 verified_resume: Default::default(),
                 resumed_clean: Default::default(),
@@ -1936,6 +1945,25 @@ impl Session {
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
         handle.start(false)?;
+        self.try_update_persistence_metadata(handle).await;
+        Ok(())
+    }
+
+    /// Replace priorities atomically. Current inflight blocks may finish.
+    pub async fn update_file_priorities(
+        &self,
+        handle: &ManagedTorrentHandle,
+        levels: Vec<crate::FilePriority>,
+    ) -> Result<(), crate::FilePriorityError> {
+        handle.with_state(|state| {
+            let mut ranks = handle.shared.file_priorities.write();
+            crate::FilePriority::validate(&levels, ranks.len())?;
+            if let ManagedTorrentState::Live(live) = state {
+                live.update_file_priorities(&levels);
+            }
+            *ranks = levels;
+            Ok(())
+        })?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }

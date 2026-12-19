@@ -246,7 +246,6 @@ impl TorrentStateLive {
         let selected_complete = paused.chunk_tracker.is_finished();
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
         let file_priorities = {
             let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
             // sort by filename, cause many torrents have random sort order.
@@ -276,7 +275,14 @@ impl TorrentStateLive {
                 live_outgoing_peers: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
-                pieces: Some(PieceTracker::new(paused.chunk_tracker)),
+                pieces: Some({
+                    let mut pieces = PieceTracker::new(paused.chunk_tracker);
+                    pieces.set_file_priorities(
+                        &paused.metadata.file_infos,
+                        &paused.shared.file_priorities.read(),
+                    );
+                    pieces
+                }),
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
@@ -916,6 +922,12 @@ impl TorrentStateLive {
             warn!(id=self.shared.id, info_hash=?self.shared.info_hash, "there's nowhere to send fatal error, receiver is dead");
         }
         Err(res)
+    }
+
+    pub(crate) fn update_file_priorities(&self, levels: &[crate::FilePriority]) {
+        if let Ok(pieces) = self.lock_write("update_file_priorities").get_pieces_mut() {
+            pieces.set_file_priorities(&self.metadata.file_infos, levels);
+        }
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {

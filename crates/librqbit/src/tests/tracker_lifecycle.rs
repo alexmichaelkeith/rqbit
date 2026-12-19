@@ -685,6 +685,38 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
         .error_for_status()?;
     assert_eq!(get.json::<serde_json::Value>().await?, caps);
     assert_eq!(t.limits().peer_limit, 7);
+    let pri = format!("{url}/file_priorities");
+    assert_eq!(
+        client
+            .post(&pri)
+            .json(&vec!["high", "low"])
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(
+        client
+            .post(&pri)
+            .json(&vec!["maximum"])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<String>>()
+            .await?,
+        ["maximum"]
+    );
+    assert_eq!(
+        client
+            .get(&pri)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Vec<String>>()
+            .await?,
+        ["maximum"]
+    );
     assert_eq!(
         client
             .post(format!("{url}/scrape"))
@@ -1491,5 +1523,54 @@ async fn web_seed_rejects_private_or_unapproved_origins_and_respects_required_en
         assert_eq!(handle.web_seed_count(), expected);
         session.stop().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_priorities_survive_pause_and_json_restart() -> anyhow::Result<()> {
+    use crate::FilePriority::*;
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let db = tempfile::tempdir()?;
+    let open = || {
+        Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(db.path().into()),
+                }),
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let t = session
+        .add_torrent(AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")), None)
+        .await?
+        .into_handle()
+        .context("handle")?;
+    t.wait_until_initialized().await?;
+    assert_eq!(t.file_priorities(), [Normal]);
+    assert!(
+        session
+            .update_file_priorities(&t, vec![Low, Low])
+            .await
+            .is_err()
+    );
+    session.update_file_priorities(&t, vec![High]).await?;
+    session.pause(&t).await?;
+    assert_eq!(t.file_priorities(), [High]);
+    session.update_file_priorities(&t, vec![Maximum]).await?;
+    session.unpause(&t).await?;
+    let hash = t.info_hash();
+    session.stop().await;
+    drop(t);
+    drop(session);
+    let session = open().await?;
+    let t = session.get(hash.into()).context("after restart")?;
+    t.wait_until_initialized().await?;
+    assert_eq!(t.file_priorities(), [Maximum]);
+    session.stop().await;
     Ok(())
 }

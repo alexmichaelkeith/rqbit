@@ -60,6 +60,8 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
             "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
             "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
             "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
+            "GET /torrents/{id_or_infohash}/file_priorities":"List file priorities",
+            "POST /torrents/{id_or_infohash}/file_priorities":"Replace file priorities in metadata order",
             "GET /torrents/{id_or_infohash}/limits": "Get the torrent's peer and transfer limits",
             "POST /torrents/{id_or_infohash}/limits": "Set the torrent's peer limit and transfer rates in bytes per second",
             "POST /torrents/{id_or_infohash}/reannounce":"Request a fresh tracker announce",
@@ -89,6 +91,10 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/dht/table", get(dht::h_dht_table))
         .route("/stats", get(torrents::h_session_stats))
         .route("/torrents", get(torrents::h_torrents_list))
+        .route(
+            "/torrents/{id}/file_priorities",
+            get(configure::h_get_file_priorities),
+        )
         .route("/torrents/{id}", get(torrents::h_torrent_details))
         .route("/torrents/{id}/haves", get(torrents::h_torrent_haves))
         .route("/torrents/{id}/metadata", get(torrents::h_metadata))
@@ -119,6 +125,10 @@ pub fn make_api_router(state: ApiState) -> Router {
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route(
+                "/torrents/{id}/file_priorities",
+                post(configure::h_update_file_priorities),
+            )
             .route("/torrents/{id}/recheck", post(configure::h_force_recheck))
             .route("/torrents/{id}/reannounce", post(configure::h_reannounce))
             .route("/torrents/{id}/scrape", post(configure::h_scrape_tracker))

@@ -50,6 +50,7 @@ mod create_torrent_file;
 mod dht_utils;
 mod error;
 pub mod file_info;
+pub use file_info::{FilePriority, FilePriorityError};
 mod file_ops;
 #[cfg(feature = "http-api")]
 pub mod http_api;
