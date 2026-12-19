@@ -400,6 +400,10 @@ struct DownloadOpts {
     #[arg(long)]
     preallocate: bool,
 
+    /// Keep incomplete downloads in a per-torrent subfolder until verified.
+    #[arg(long)]
+    incomplete_folder: Option<PathBuf>,
+
     /// Exit the program once the torrents complete download.
     #[arg(short = 'e', long)]
     exit_on_finish: bool,
@@ -858,6 +862,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 only_files_regex: download_opts.only_files_matching_regex.clone(),
                 overwrite: download_opts.overwrite,
                 preallocate: download_opts.preallocate,
+                incomplete_folder: download_opts.incomplete_folder.clone(),
                 list_only: download_opts.list,
                 force_tracker_interval: opts.force_tracker_interval,
                 sub_folder: download_opts.sub_folder.clone(),

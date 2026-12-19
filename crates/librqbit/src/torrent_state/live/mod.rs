@@ -948,6 +948,9 @@ impl TorrentStateLive {
         // table under the state lock is the reverse order, and the two deadlock.
         self.selection_finished(hns.finished());
         if hns.finished() {
+            if hns.selected_bytes > 0 {
+                self.shared.schedule_move();
+            }
             self.finished_notify.notify_waiters();
         }
         if !hns.finished() {
@@ -1013,6 +1016,9 @@ impl TorrentStateLive {
             self.shared.refresh_activity();
         }
         if chunks.is_finished() {
+            if chunks.get_hns().selected_bytes > 0 {
+                self.shared.schedule_move();
+            }
             self.selection_finished(true);
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);

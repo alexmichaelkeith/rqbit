@@ -149,3 +149,113 @@ async fn storage_edits_reject_traversal_symlinks_and_roll_back_conflicts() -> an
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_folder_restores_then_moves_only_after_selected_files_verify()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let (info, _) = v2_pair_info();
+    let bytes = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let session = open(root.path(), state.path()).await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(bytes),
+            Some(AddTorrentOptions {
+                paused: true,
+                incomplete_folder: Some("pending".into()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("incomplete")?;
+    timeout(Duration::from_secs(5), t.wait_until_initialized()).await??;
+    let staging = t.output_folder().to_owned();
+    let target = root.path().join("pair");
+    assert_eq!(t.pending_output_folder().as_deref(), Some(target.as_path()));
+    assert_eq!(
+        staging.file_name().unwrap(),
+        t.info_hash().as_string().as_str()
+    );
+    assert!(!target.exists());
+    fs::write(staging.join("a"), b"abc")?;
+    let id = t.id();
+    session.stop().await;
+    drop((t, session));
+    let session = open(root.path(), state.path()).await?;
+    let t = session.get(id.into()).context("restored")?;
+    timeout(Duration::from_secs(5), t.wait_until_initialized()).await??;
+    assert_eq!(t.output_folder(), staging);
+    assert_eq!(t.stats().progress_bytes, 3);
+    assert_eq!(t.pending_output_folder(), Some(target.clone()));
+    assert!(!target.exists());
+    fs::write(staging.join("b"), b"de")?;
+    t.force_recheck().await?;
+    timeout(Duration::from_secs(5), t.wait_until_completed()).await??;
+    assert_eq!(t.output_folder(), target);
+    assert!(t.is_paused() && !t.storage_move_failed());
+    assert_eq!(t.pending_output_folder(), None);
+    assert_eq!(fs::read(target.join("a"))?, b"abc");
+    assert_eq!(fs::read(target.join("b"))?, b"de");
+    assert!(!staging.join("a").exists());
+    assert!(!staging.join("b").exists());
+    session.stop().await;
+    drop((session, t));
+    let session = open(root.path(), state.path()).await?;
+    let t = session.get(id.into()).context("restored completed")?;
+    timeout(Duration::from_secs(5), t.wait_until_completed()).await??;
+    assert_eq!(t.output_folder(), target);
+    assert_eq!(t.pending_output_folder(), None);
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_folder_conflict_keeps_verified_payload_for_manual_recovery()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let (info, _) = v2_pair_info();
+    let bytes = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let session = open(root.path(), state.path()).await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(bytes),
+            Some(AddTorrentOptions {
+                incomplete_folder: Some("pending".into()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("incomplete")?;
+    timeout(Duration::from_secs(5), t.wait_until_initialized()).await??;
+    let old = t.output_folder().to_owned();
+    fs::write(old.join("a"), b"abc")?;
+    fs::write(old.join("b"), b"de")?;
+    fs::create_dir(root.path().join("pair"))?;
+    fs::write(root.path().join("pair/b"), b"untouched")?;
+    t.force_recheck().await?;
+    assert!(
+        timeout(Duration::from_secs(5), t.wait_until_completed())
+            .await?
+            .is_err()
+    );
+    assert!(t.storage_move_failed());
+    assert!(t.live().is_some());
+    assert_eq!(fs::read(root.path().join("pair/b"))?, b"untouched");
+    assert_eq!(fs::read(old.join("a"))?, b"abc");
+    assert_eq!(fs::read(old.join("b"))?, b"de");
+    assert!(!root.path().join("pair/a").exists());
+    session
+        .move_storage(&t, root.path().join("recovered"))
+        .await?;
+    assert!(!t.storage_move_failed());
+    timeout(Duration::from_secs(5), t.wait_until_completed()).await??;
+    assert_eq!(fs::read(root.path().join("recovered/b"))?, b"de");
+    session.stop().await;
+    Ok(())
+}

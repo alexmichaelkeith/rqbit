@@ -292,6 +292,7 @@ pub struct ManagedTorrentShared {
     pub(crate) web_seeds: Vec<url::Url>,
     pub(crate) file_priorities: parking_lot::RwLock<Vec<crate::FilePriority>>,
     pub(crate) tracker_edits: tokio::sync::Mutex<()>,
+    pub(crate) staging: crate::session::incomplete::Staging,
     pub(crate) storage_edit: tokio::sync::Mutex<()>,
     pub(crate) renames: parking_lot::RwLock<crate::session::relocate::Renames>,
     pub(crate) tracker_override: parking_lot::RwLock<Option<Vec<Vec<url::Url>>>>,
@@ -598,6 +599,9 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    if paused.hns().finished() && paused.hns().selected_bytes > 0 {
+                                        t.shared.schedule_move();
+                                    }
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, g.paused, session, Some(g), token, false)
@@ -904,16 +908,17 @@ impl ManagedTorrent {
                 if let Some(live) = live {
                     tokio::select! {
                         _ = changed => continue,
-                        _ = live.wait_until_completed() => return Ok(()),
+                        _ = live.wait_until_completed() => break,
                     }
                 } else if self.with_state(
                     |state| matches!(state,ManagedTorrentState::Paused(p) if p.hns().finished()),
                 ) {
-                    return Ok(());
+                    break;
                 } else {
                     changed.await;
                 }
             }
+            self.finish_staging().await
         }
         .boxed()
     }
@@ -941,6 +946,9 @@ impl ManagedTorrent {
             ManagedTorrentState::None => {}
             ManagedTorrentState::Paused(p) => {
                 p.update_only_files(only_files)?;
+                if p.hns().finished() && p.hns().selected_bytes > 0 {
+                    self.shared.schedule_move();
+                }
             }
             ManagedTorrentState::Live(l) => {
                 l.update_only_files(only_files)?;

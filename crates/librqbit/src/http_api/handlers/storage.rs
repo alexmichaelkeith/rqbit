@@ -56,7 +56,7 @@ pub async fn get(
         .map(|idx| handle.file_path(idx))
         .collect::<Vec<_>>();
     Ok(Json(
-        serde_json::json!({"output_folder":handle.output_folder(),"files":paths}),
+        serde_json::json!({"output_folder":handle.output_folder(),"files":paths,"final_output_folder":handle.pending_output_folder(),"move_failed":handle.storage_move_failed()}),
     ))
 }
 

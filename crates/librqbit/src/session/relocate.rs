@@ -397,6 +397,7 @@ impl crate::torrent_state::ManagedTorrentShared {
 }
 
 enum Edit {
+    Finish,
     Move(PathBuf),
     Rename(usize, PathBuf),
 }
@@ -432,6 +433,13 @@ impl Session {
             .await
     }
 
+    pub(super) async fn finish_download(
+        self: &Arc<Self>,
+        handle: &Arc<ManagedTorrent>,
+    ) -> Result<()> {
+        self.edit_storage(handle, Edit::Finish).await
+    }
+
     async fn edit_storage(
         self: &Arc<Self>,
         torrent: &Arc<ManagedTorrent>,
@@ -452,7 +460,20 @@ impl Session {
             }
             let mut root = handle.output_folder().to_owned();
             let mut names = handle.shared.renames.read().clone();
+            let moving = !matches!(&edit, Edit::Rename(..));
             match edit {
+                Edit::Finish => {
+                    let Some(destination) = handle.pending_output_folder() else {
+                        return Ok(());
+                    };
+                    if !handle
+                        .with_chunk_tracker(|c| c.is_finished() && c.get_hns().selected_bytes > 0)
+                        .unwrap_or_default()
+                    {
+                        return Ok(());
+                    }
+                    root = destination;
+                }
                 Edit::Move(target) => {
                     if root == target {
                         return Ok(());
@@ -494,6 +515,9 @@ impl Session {
                 .spawner
                 .block_in_place_with_semaphore(|| handle.install_location(root, names))
                 .await;
+            if moving && transaction.is_ok() {
+                handle.shared.staging.installed();
+            }
             let restart = if resume && !session.activity.closing() {
                 handle.start(false)
             } else {
@@ -534,7 +558,6 @@ impl Session {
         .map_err(|_| StorageEditError::Interrupted)?
     }
 
-    #[cfg(feature = "http-api")]
     pub(crate) fn storage_subfolder(&self, relative: &Path) -> Result<PathBuf> {
         validate_relative(relative)?;
         let root = fs::canonicalize(&self.output_folder)?;

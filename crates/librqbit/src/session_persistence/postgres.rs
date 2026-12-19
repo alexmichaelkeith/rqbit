@@ -24,6 +24,7 @@ struct TorrentsTableRecord {
     torrent_bytes: Vec<u8>,
     trackers: Vec<String>,
     output_folder: String,
+    final_output: Option<String>,
     only_files: Option<Vec<i32>>,
     is_paused: bool,
     uploaded_bytes: i64,
@@ -42,6 +43,7 @@ impl TorrentsTableRecord {
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
                 output_folder: PathBuf::from(self.output_folder),
+                final_output: self.final_output.map(PathBuf::from),
                 renamed_files: serde_json::from_str(&self.renamed_files).ok()?,
                 only_files: self
                     .only_files
@@ -112,6 +114,7 @@ impl PostgresSessionStorage {
         exec!(
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS renamed_files TEXT NOT NULL DEFAULT '{}'"
         );
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS final_output TEXT");
         Ok(Self { pool })
     }
 }
@@ -154,8 +157,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
         let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits, renamed_files)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits, renamed_files, final_output)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -187,6 +190,11 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
             .bind(serde_json::to_string(&torrent.seed_limits())?)
             .bind(renamed_files)
+            .bind(
+                torrent
+                    .pending_output_folder()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            )
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -219,7 +227,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
-        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7,renamed_files=$8,output_folder=$9 WHERE id = $3")
+        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7,renamed_files=$8,output_folder=$10,final_output=$9 WHERE id = $3")
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
                     .filter_map(|f| f.try_into().ok())
@@ -232,6 +240,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
             .bind(serde_json::to_string(&torrent.seed_limits())?)
             .bind(renamed_files)
+            .bind(torrent.pending_output_folder().map(|p|p.to_string_lossy().into_owned()))
             .bind(torrent.output_folder().to_str().context("output folder")?.to_owned())
             .execute(&self.pool)
             .await

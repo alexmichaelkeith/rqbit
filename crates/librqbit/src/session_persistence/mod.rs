@@ -30,6 +30,8 @@ pub struct SerializedTorrent {
     trackers: HashSet<String>,
     output_folder: PathBuf,
     #[serde(default)]
+    final_output: Option<PathBuf>,
+    #[serde(default)]
     renamed_files: crate::session::relocate::Renames,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -64,7 +66,18 @@ impl SerializedTorrent {
             AddTorrent::from_url(magnet)
         };
 
+        let (output_folder, incomplete_folder) = match self.final_output {
+            Some(destination) => {
+                let base = self
+                    .output_folder
+                    .parent()
+                    .context("missing staging root")?;
+                (destination, Some(base.to_owned()))
+            }
+            None => (self.output_folder, None),
+        };
         let opts = AddTorrentOptions {
+            incomplete_folder,
             paused: self.is_paused,
             renamed_files: self.renamed_files,
             tracker_tiers: self.tracker_override,
@@ -72,12 +85,7 @@ impl SerializedTorrent {
             initial_transfer_totals: self.totals,
             initial_seed_time_ms: self.seed_time_ms,
             seed_limits: self.seed_limits,
-            output_folder: Some(
-                self.output_folder
-                    .to_str()
-                    .context("broken path")?
-                    .to_owned(),
-            ),
+            output_folder: Some(output_folder.to_str().context("broken path")?.to_owned()),
             only_files: self.only_files,
             overwrite: true,
             ..Default::default()

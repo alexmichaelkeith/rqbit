@@ -1,3 +1,4 @@
+pub(crate) mod incomplete;
 pub(crate) mod relocate;
 use std::{
     borrow::Cow,
@@ -400,6 +401,10 @@ pub struct AddTorrentOptions {
     pub list_only: bool,
     /// The output folder for the torrent. If not set, the session's default one will be used.
     pub output_folder: Option<String>,
+    /// Stage under this root in a subdirectory named for the torrent hash.
+    /// Relative paths are resolved against the session directory.
+    #[serde(default)]
+    pub incomplete_folder: Option<PathBuf>,
     /// Sub-folder within session's default output folder. Will error if "output_folder" if also set.
     /// By default, multi-torrent files are downloaded to a sub-folder.
     pub sub_folder: Option<String>,
@@ -1648,6 +1653,21 @@ impl Session {
             }));
         }
 
+        let (output_folder, final_output) = if let Some(base) = opts.incomplete_folder {
+            let destination = std::path::absolute(output_folder)?;
+            let staging = self
+                .spawner
+                .block_in_place_with_semaphore(|| self.staging_path(&base, &info_hash.as_string()))
+                .await?;
+            if staging == destination {
+                (destination, None)
+            } else {
+                (staging, Some(destination))
+            }
+        } else {
+            (output_folder, None)
+        };
+
         let storage_factory = opts
             .storage_factory
             .take()
@@ -1693,6 +1713,7 @@ impl Session {
                 tracker_override: parking_lot::RwLock::new(opts.tracker_tiers),
                 tracker_edits: Default::default(),
                 storage_edit: Default::default(),
+                staging: incomplete::Staging::new(final_output),
                 renames: parking_lot::RwLock::new(opts.renamed_files),
                 file_priorities: parking_lot::RwLock::new(file_priorities),
                 web_seeds,

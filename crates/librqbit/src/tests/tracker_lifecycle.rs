@@ -960,6 +960,7 @@ async fn v2_aligned_files_transfer_without_padding() -> anyhow::Result<()> {
             AddTorrent::from_bytes(torrent),
             Some(AddTorrentOptions {
                 initial_peers: Some(vec![seed.listen_addr().unwrap()]),
+                incomplete_folder: Some("partial".into()),
                 ..Default::default()
             }),
         )
@@ -970,6 +971,9 @@ async fn v2_aligned_files_transfer_without_padding() -> anyhow::Result<()> {
     assert_eq!(std::fs::read(dst.path().join("pair/a"))?, b"abc");
     assert_eq!(std::fs::read(dst.path().join("pair/b"))?, b"de");
     assert!(!dst.path().join("pair/.pad").exists());
+    assert_eq!(h.output_folder(), dst.path().join("pair"));
+    assert!(!h.storage_move_failed());
+    assert!(h.pending_output_folder().is_none());
     assert_eq!(h.stats().total_bytes, 5);
     assert_eq!(h.stats().progress_bytes, 5);
     assert_eq!(h.transfer_totals().downloaded_bytes, 5);
