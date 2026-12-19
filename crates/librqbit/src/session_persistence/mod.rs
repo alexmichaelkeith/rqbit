@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use librqbit_core::Id20;
-use librqbit_core::magnet::Magnet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
@@ -87,17 +86,10 @@ impl SerializedTorrent {
         &self.info_hash
     }
     pub fn into_add_torrent(self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
-        let add_torrent = if !self.torrent_bytes.is_empty() {
-            AddTorrent::TorrentFileBytes(self.torrent_bytes)
-        } else {
-            let magnet = Magnet::from_id20(
-                self.info_hash,
-                self.trackers.into_iter().collect(),
-                self.only_files.clone(),
-            )
-            .to_string();
-            AddTorrent::from_url(magnet)
-        };
+        // Persisted handles have already resolved metadata. A reconstructed
+        // magnet would announce a possibly private torrent on public networks.
+        anyhow::ensure!(!self.torrent_bytes.is_empty(), "missing saved metainfo");
+        let add_torrent = AddTorrent::TorrentFileBytes(self.torrent_bytes);
 
         let (output_folder, incomplete_folder) = match self.final_output {
             Some(destination) => {

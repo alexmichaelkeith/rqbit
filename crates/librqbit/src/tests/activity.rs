@@ -774,3 +774,136 @@ async fn stream_demand_excludes_missing_playback_bytes_from_seed_time_and_queue(
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_store_concurrent_admissions_reserve_distinct_ids_and_resume_in_place()
+-> anyhow::Result<()> {
+    let state = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let opts = || SessionOptions {
+        persistence: Some(crate::SessionPersistenceConfig::Json {
+            folder: Some(state.path().into()),
+        }),
+        fastresume: true,
+        disable_trackers: true,
+        ..isolated()
+    };
+    let session = Session::new_with_opts(dir.path().into(), opts()).await?;
+    let mut jobs = Vec::new();
+    for n in 0..12 {
+        let name = format!("s{n:03}");
+        std::fs::write(dir.path().join(&name), b"abc")?;
+        let session = session.clone();
+        jobs.push(async move { add(&session, &name).await });
+    }
+    let handles = futures::future::try_join_all(jobs).await?;
+    assert_eq!(
+        handles
+            .iter()
+            .map(|h| h.id())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        12
+    );
+    session.stop().await;
+    let saved = handles
+        .iter()
+        .map(|h| {
+            let path = state.path().join(format!("{:?}.torrent", h.info_hash()));
+            (
+                h.id(),
+                h.info_hash(),
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let restored = Session::new_with_opts(dir.path().into(), opts()).await?;
+    for (id, hash, modified) in saved {
+        let h = restored.get(hash.into()).context("missing torrent")?;
+        assert_eq!(h.id(), id);
+        h.wait_until_initialized().await?;
+        assert!(h.resumed_without_recheck());
+        let path = state.path().join(format!("{hash:?}.torrent"));
+        assert_eq!(std::fs::metadata(path)?.modified()?, modified);
+    }
+    assert!(add(&restored, "next").await?.id() >= 12);
+    restored.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_store_missing_private_metadata_stays_offline_until_repaired() -> anyhow::Result<()> {
+    let state = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let data = metainfo(&format!("http://{}", trap.local_addr()?));
+    let opts = || SessionOptions {
+        persistence: Some(crate::SessionPersistenceConfig::Json {
+            folder: Some(state.path().into()),
+        }),
+        ..isolated()
+    };
+    let session = Session::new_with_opts(dir.path().into(), opts()).await?;
+    let paused = || {
+        Some(AddTorrentOptions {
+            paused: true,
+            overwrite: true,
+            ..Default::default()
+        })
+    };
+    let hash = librqbit_core::torrent_metainfo::torrent_from_bytes(&data)
+        .unwrap()
+        .info_hash;
+    let path = state.path().join(format!("{hash:?}.torrent"));
+    // A failed atomic replacement cannot admit a record without its metadata.
+    std::fs::create_dir(&path)?;
+    assert!(
+        session
+            .add_torrent(AddTorrent::from_bytes(data.clone()), paused())
+            .await
+            .is_err()
+    );
+    assert!(session.get(hash.into()).is_none());
+    assert_eq!(std::fs::read_dir(state.path())?.count(), 1);
+    std::fs::remove_dir(&path)?;
+    let first = session
+        .add_torrent(AddTorrent::from_bytes(data.clone()), paused())
+        .await?
+        .into_handle()
+        .context("first")?;
+    let other = session
+        .add_torrent(AddTorrent::from_bytes(fixture("good")), paused())
+        .await?
+        .into_handle()
+        .context("second")?;
+    first.wait_until_initialized().await?;
+    other.wait_until_initialized().await?;
+    session.stop().await;
+    for damaged in [None, Some(Vec::new()), Some(fixture("swap"))] {
+        if let Some(bytes) = damaged {
+            std::fs::write(&path, bytes)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+        let recovered = tokio::select! {
+            request = trap.accept() => panic!("private magnet fallback: {:?}", request.map(|(_,addr)|addr)),
+            session = timeout(Duration::from_secs(5),Session::new_with_opts(dir.path().into(),opts())) => session??
+        };
+        assert!(recovered.get(hash.into()).is_none());
+        assert!(recovered.get(other.info_hash().into()).is_some());
+        recovered.stop().await;
+    }
+    std::fs::write(&path, data)?;
+    let repaired = Session::new_with_opts(dir.path().into(), opts()).await?;
+    assert_eq!(
+        repaired.get(hash.into()).context("repaired")?.id(),
+        first.id()
+    );
+    repaired.stop().await;
+    assert!(
+        timeout(Duration::from_millis(100), trap.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

@@ -1151,7 +1151,13 @@ impl Session {
                                     let (id, st) = st?;
                                     let expected = *st.info_hash();
                                     let span = add_torrent_span(&expected);
-                                    let (add_torrent, mut opts) = st.into_add_torrent()?;
+                                    let (add_torrent, mut opts) = match st.into_add_torrent() {
+                                        Ok(add) => add,
+                                        Err(error) => {
+                                            warn!(id, %error, "skipping invalid saved torrent");
+                                            continue;
+                                        }
+                                    };
                                     opts.preferred_id = Some(id);
                                     let fut = session.add_torrent_with_hash(add_torrent, Some(opts),Some(expected));
                                     let fut = fut.instrument(span);
@@ -1529,7 +1535,8 @@ impl Session {
                 }
             };
 
-            self.add_torrent_internal(add_res, opts).await
+            self.add_torrent_internal(add_res, opts, restored_hash.is_some())
+                .await
         }
         .instrument(debug_span!(parent: self.rs(), "add_torrent"))
         .boxed()
@@ -1582,6 +1589,7 @@ impl Session {
         self: &Arc<Self>,
         add_res: InternalAddResult,
         mut opts: AddTorrentOptions,
+        restoring: bool,
     ) -> anyhow::Result<AddTorrentResponse> {
         let InternalAddResult {
             info_hash,
@@ -1824,7 +1832,8 @@ impl Session {
             (handle, metadata)
         };
 
-        if let Some(p) = self.persistence.as_ref()
+        if !restoring
+            && let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
             self.db.write().remove_torrent(id);
