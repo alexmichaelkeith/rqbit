@@ -30,6 +30,7 @@ struct TorrentsTableRecord {
     downloaded_bytes: i64,
     seed_time_ms: i64,
     seed_limits: String,
+    renamed_files: String,
 }
 
 impl TorrentsTableRecord {
@@ -41,6 +42,7 @@ impl TorrentsTableRecord {
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
                 output_folder: PathBuf::from(self.output_folder),
+                renamed_files: serde_json::from_str(&self.renamed_files).ok()?,
                 only_files: self
                     .only_files
                     .map(|v| v.into_iter().map(|v| v as usize).collect()),
@@ -107,6 +109,9 @@ impl PostgresSessionStorage {
         exec!(
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS seed_limits TEXT NOT NULL DEFAULT '{}'"
         );
+        exec!(
+            "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS renamed_files TEXT NOT NULL DEFAULT '{}'"
+        );
         Ok(Self { pool })
     }
 }
@@ -148,8 +153,9 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits, renamed_files)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -165,9 +171,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             )
             .bind(
                 torrent
-                    .shared()
-                    .options
-                    .output_folder
+                    .output_folder()
                     .to_str()
                     .context("output_folder")?
                     .to_owned(),
@@ -182,6 +186,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
             .bind(serde_json::to_string(&torrent.seed_limits())?)
+            .bind(renamed_files)
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -213,7 +218,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7 WHERE id = $3")
+        let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
+        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7,renamed_files=$8,output_folder=$9 WHERE id = $3")
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
                     .filter_map(|f| f.try_into().ok())
@@ -225,6 +231,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
             .bind(serde_json::to_string(&torrent.seed_limits())?)
+            .bind(renamed_files)
+            .bind(torrent.output_folder().to_str().context("output folder")?.to_owned())
             .execute(&self.pool)
             .await
             .context("error executing UPDATE torrents")?;

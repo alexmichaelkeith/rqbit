@@ -1,3 +1,4 @@
+pub(crate) mod relocate;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -388,6 +389,9 @@ pub struct AddTorrentOptions {
     /// Reserve disk space for selected file extensions before starting.
     #[serde(default)]
     pub preallocate: bool,
+    /// On-disk file names previously returned by the storage API.
+    #[serde(skip)]
+    pub renamed_files: std::collections::BTreeMap<usize, PathBuf>,
     /// Initial priorities, one per entry in metadata.file_infos (including padding).
     #[serde(default)]
     pub file_priorities: Option<Vec<crate::FilePriority>>,
@@ -1337,6 +1341,7 @@ impl Session {
             .collect::<Vec<_>>();
         // Keep the UDP tracker socket alive through the bounded stop round.
         futures::future::join_all(torrents.iter().map(|torrent| async {
+            let _operation = torrent.shared.storage_edit.lock().await;
             if let Err(e) = torrent.pause().await {
                 debug!("error pausing torrent: {e:#}");
             }
@@ -1570,6 +1575,9 @@ impl Session {
             }
         };
         opts.seed_limits.validate()?;
+        if !opts.renamed_files.is_empty() {
+            relocate::validate_renames(&metadata, &opts.renamed_files)?;
+        }
         let file_priorities = opts
             .file_priorities
             .take()
@@ -1684,6 +1692,8 @@ impl Session {
                 tracker_tiers: tiers,
                 tracker_override: parking_lot::RwLock::new(opts.tracker_tiers),
                 tracker_edits: Default::default(),
+                storage_edit: Default::default(),
+                renames: parking_lot::RwLock::new(opts.renamed_files),
                 file_priorities: parking_lot::RwLock::new(file_priorities),
                 web_seeds,
                 verified_resume: Default::default(),
@@ -1713,7 +1723,7 @@ impl Session {
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
                     preallocate: opts.preallocate,
-                    output_folder,
+                    output_folder: relocate::Folder::new(output_folder),
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
@@ -1788,11 +1798,20 @@ impl Session {
                 .copied()
                 .context("no such torrent in db")?,
         };
-        let removed = self
-            .db
-            .write()
-            .remove_torrent(id)
-            .with_context(|| format!("torrent with id {id} did not exist"))?;
+        let current = self.get(id.into()).context("no such torrent in db")?;
+        let _operation = current.shared.storage_edit.lock().await;
+        let removed = {
+            let mut db = self.db.write();
+            if !db
+                .torrents
+                .get(&id)
+                .is_some_and(|h| Arc::ptr_eq(h, &current))
+            {
+                bail!("torrent already removed")
+            }
+            db.remove_torrent(id)
+        }
+        .with_context(|| format!("torrent with id {id} did not exist"))?;
 
         self.activity.refresh();
         if let Err(e) = removed.pause().await {
@@ -1839,15 +1858,15 @@ impl Session {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
             (Ok(storage), true) => {
                 debug!("will delete files");
-                remove_files_and_dirs(&metadata.file_infos, &storage);
-                if removed.shared().options.output_folder != self.output_folder
+                let mut files = metadata.file_infos.clone();
+                for (idx, name) in removed.shared.renames.read().iter() {
+                    files[*idx].relative_filename = name.clone();
+                }
+                remove_files_and_dirs(&files, &storage);
+                if removed.output_folder() != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
-                    warn!(
-                        ?id,
-                        "error removing {:?}: {e:#}",
-                        removed.shared().options.output_folder
-                    )
+                    warn!(?id, "error removing {:?}: {e:#}", removed.output_folder())
                 }
             }
             (_, false) => {
@@ -1989,12 +2008,14 @@ impl Session {
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let _operation = handle.shared.storage_edit.lock().await;
         handle.pause().await?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let _operation = handle.shared.storage_edit.lock().await;
         handle.start(false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())

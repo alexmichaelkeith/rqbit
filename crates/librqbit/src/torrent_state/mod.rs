@@ -8,7 +8,7 @@ pub mod utils;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
@@ -155,7 +155,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
     pub preallocate: bool,
-    pub output_folder: PathBuf,
+    pub output_folder: crate::session::relocate::Folder,
     pub initial_peers: Vec<SocketAddr>,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
@@ -292,6 +292,8 @@ pub struct ManagedTorrentShared {
     pub(crate) web_seeds: Vec<url::Url>,
     pub(crate) file_priorities: parking_lot::RwLock<Vec<crate::FilePriority>>,
     pub(crate) tracker_edits: tokio::sync::Mutex<()>,
+    pub(crate) storage_edit: tokio::sync::Mutex<()>,
+    pub(crate) renames: parking_lot::RwLock<crate::session::relocate::Renames>,
     pub(crate) tracker_override: parking_lot::RwLock<Option<Vec<Vec<url::Url>>>>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
@@ -425,7 +427,7 @@ impl ManagedTorrent {
 
     /// The resolved on-disk folder this torrent's files are written under.
     pub fn output_folder(&self) -> &Path {
-        &self.shared.options.output_folder
+        self.shared.options.output_folder.path()
     }
 
     pub fn with_metadata<R>(
@@ -686,6 +688,7 @@ impl ManagedTorrent {
     /// Discard saved verification state and schedule a complete check. This
     /// preserves the handle, file selection, limits and transfer accounting.
     pub async fn force_recheck(self: &Arc<Self>) -> std::result::Result<(), RecheckError> {
+        let _operation = self.shared.storage_edit.lock().await;
         let (was_paused, was_live) = {
             let state = self.locked.read();
             match &state.state {

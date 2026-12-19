@@ -28,7 +28,8 @@ impl StorageFactory for FilesystemStorageFactory {
         _metadata: &TorrentMetadata,
     ) -> anyhow::Result<FilesystemStorage> {
         Ok(FilesystemStorage {
-            output_folder: shared.options.output_folder.clone(),
+            output_folder: shared.options.output_folder.path().to_owned(),
+            renames: shared.renames.read().clone(),
             opened_files: Default::default(),
         })
     }
@@ -40,6 +41,7 @@ impl StorageFactory for FilesystemStorageFactory {
 
 pub struct FilesystemStorage {
     pub(crate) output_folder: PathBuf,
+    pub(crate) renames: crate::session::relocate::Renames,
     pub(crate) opened_files: Vec<OpenedFile>,
 }
 
@@ -53,11 +55,16 @@ impl FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            renames: self.renames.clone(),
         })
     }
 }
 
 impl TorrentStorage for FilesystemStorage {
+    fn filesystem(&self) -> Option<&FilesystemStorage> {
+        Some(self)
+    }
+
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         self.opened_files
             .get(file_id)
@@ -120,6 +127,7 @@ impl TorrentStorage for FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            renames: self.renames.clone(),
         }))
     }
 
@@ -151,6 +159,7 @@ impl TorrentStorage for FilesystemStorage {
         let mut reopened = Self {
             opened_files: Default::default(),
             output_folder: self.output_folder.clone(),
+            renames: self.renames.clone(),
         };
         reopened.open_payload(metadata, true)?;
         Ok(Box::new(reopened))
@@ -164,9 +173,12 @@ impl FilesystemStorage {
         allow_overwrite: bool,
     ) -> anyhow::Result<()> {
         let mut files = Vec::<OpenedFile>::new();
-        for file_details in metadata.file_infos.iter() {
+        for (idx, file_details) in metadata.file_infos.iter().enumerate() {
             let mut full_path = self.output_folder.clone();
-            let relative_path = &file_details.relative_filename;
+            let relative_path = self
+                .renames
+                .get(&idx)
+                .unwrap_or(&file_details.relative_filename);
             full_path.push(relative_path);
 
             if file_details.attrs.padding {

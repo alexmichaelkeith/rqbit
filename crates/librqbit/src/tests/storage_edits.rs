@@ -1,0 +1,151 @@
+use anyhow::Context;
+use std::{fs, sync::Arc, time::Duration};
+use tokio::time::timeout;
+
+use super::tracker_lifecycle::{isolated, v2_pair_info};
+use crate::{
+    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, StorageEditError,
+};
+
+async fn pair(
+    root: &std::path::Path,
+    state: &std::path::Path,
+) -> anyhow::Result<(Arc<Session>, Arc<ManagedTorrent>)> {
+    let (info, _) = v2_pair_info();
+    let torrent = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let dir = root.join("pair");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("a"), b"abc")?;
+    fs::write(dir.join("b"), b"de")?;
+    let session = open(root, state).await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("pair")?;
+    timeout(Duration::from_secs(5), t.wait_until_completed()).await??;
+    Ok((session, t))
+}
+
+async fn open(root: &std::path::Path, state: &std::path::Path) -> anyhow::Result<Arc<Session>> {
+    Session::new_with_opts(
+        root.into(),
+        SessionOptions {
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(state.into()),
+            }),
+            disable_trackers: true,
+            fastresume: true,
+            ..isolated()
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_move_rename_recheck_restart_and_delete_only_owned_files()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let (session, t) = pair(root.path(), state.path()).await?;
+    let old = t.output_folder();
+    let hash = t.info_hash();
+    fs::write(old.join("unrelated"), b"keep")?;
+    session.rename_file(&t, 0, "video/part.bin".into()).await?;
+    assert!(t.live().is_some());
+    assert!(!old.join("a").exists());
+    assert_eq!(fs::read(t.file_path(0).unwrap())?, b"abc");
+    assert_eq!(t.file_path(1), None);
+    assert_eq!(t.info_hash(), hash);
+    session.pause(&t).await?;
+    session.move_storage(&t, target.path().to_owned()).await?;
+    assert!(t.is_paused());
+    assert_eq!(t.output_folder(), target.path());
+    assert_eq!(fs::read(old.join("unrelated"))?, b"keep");
+    assert!(!old.join("b").exists());
+    assert_eq!(fs::read(target.path().join("video/part.bin"))?, b"abc");
+    assert_eq!(fs::read(target.path().join("b"))?, b"de");
+    t.force_recheck().await?;
+    timeout(Duration::from_secs(4), t.wait_until_initialized()).await??;
+    assert!(t.stats().finished && t.is_paused());
+    let id = t.id();
+    session.stop().await;
+    drop((session, t));
+    let session = open(root.path(), state.path()).await?;
+    let t = session.get(id.into()).context("restored")?;
+    timeout(Duration::from_secs(4), t.wait_until_initialized()).await??;
+    assert!(t.stats().finished && t.is_paused());
+    assert_eq!(t.info_hash(), hash);
+    assert_eq!(t.file_path(0), Some(target.path().join("video/part.bin")));
+    assert!(!target.path().join("a").exists());
+    fs::write(target.path().join("keep"), b"keep")?;
+    session.delete(id.into(), true).await?;
+    assert!(!target.path().join("video/part.bin").exists());
+    assert!(!target.path().join("b").exists());
+    assert_eq!(fs::read(target.path().join("keep"))?, b"keep");
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_reject_traversal_symlinks_and_roll_back_conflicts() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let (session, t) = pair(root.path(), state.path()).await?;
+    for path in [
+        "../outside",
+        "/absolute",
+        "dir/../outside",
+        "./bad",
+        "C:\\temp",
+        "",
+    ] {
+        assert!(matches!(
+            session.rename_file(&t, 0, path.into()).await,
+            Err(StorageEditError::InvalidPath)
+        ));
+    }
+    assert!(matches!(
+        session.rename_file(&t, 1, "padding".into()).await,
+        Err(StorageEditError::InvalidFile)
+    ));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target.path(), t.output_folder().join("link"))?;
+        assert!(matches!(
+            session.rename_file(&t, 0, "link/outside".into()).await,
+            Err(StorageEditError::InvalidPath)
+        ));
+        assert!(!target.path().join("outside").exists());
+    }
+    fs::write(target.path().join("b"), b"keep")?;
+    assert!(matches!(
+        session.move_storage(&t, target.path().to_owned()).await,
+        Err(StorageEditError::Conflict)
+    ));
+    assert!(t.live().is_some());
+    assert_eq!(fs::read(target.path().join("b"))?, b"keep");
+    assert!(!target.path().join("a").exists());
+    assert_eq!(fs::read(t.file_path(0).unwrap())?, b"abc");
+    assert_eq!(fs::read(t.file_path(2).unwrap())?, b"de");
+    fs::write(root.path().join("replacement"), b"bad")?;
+    fs::rename(root.path().join("replacement"), t.file_path(0).unwrap())?;
+    assert!(matches!(
+        session.rename_file(&t, 0, "other".into()).await,
+        Err(StorageEditError::Changed)
+    ));
+    assert_eq!(fs::read(t.file_path(0).unwrap())?, b"bad");
+    session.stop().await;
+    Ok(())
+}

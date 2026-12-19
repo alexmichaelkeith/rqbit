@@ -718,6 +718,42 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
             .as_u16(),
         422
     );
+    let move_url = format!("{url}/move");
+    assert_eq!(
+        client
+            .post(&move_url)
+            .json(&serde_json::json!({"sub_folder":"../escape"}))
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        422
+    );
+    client
+        .post(&move_url)
+        .json(&serde_json::json!({"sub_folder":"video"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    client
+        .post(format!("{url}/rename"))
+        .json(&serde_json::json!({"file_idx":0,"relative_path":"movie"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let storage = client
+        .get(format!("{url}/storage"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(
+        storage["files"][0],
+        serde_json::json!(dir.path().canonicalize()?.join("video/movie"))
+    );
+    assert!(t.is_paused());
+    assert!(!dir.path().join("test").exists());
     let pri = format!("{url}/file_priorities");
     assert_eq!(
         client
@@ -859,7 +895,7 @@ async fn clean_resume_skips_payload_and_rechecks_same_size_replacement() -> anyh
     session.stop().await;
     Ok(())
 }
-fn v2_pair_info() -> (Vec<u8>, librqbit_core::Id32) {
+pub(crate) fn v2_pair_info() -> (Vec<u8>, librqbit_core::Id32) {
     use sha1w::{ISha256, Sha256};
     let digest = |data: &[u8]| {
         let mut h = Sha256::new();

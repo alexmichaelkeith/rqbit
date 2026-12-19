@@ -163,7 +163,8 @@ impl JsonSessionPersistenceStore {
             clean: None,
             tracker_override: torrent.shared.tracker_override.read().clone(),
             file_priorities: Some(torrent.file_priorities()),
-            output_folder: torrent.shared().options.output_folder.clone(),
+            output_folder: torrent.output_folder().to_owned(),
+            renamed_files: torrent.shared.renames.read().clone(),
         };
 
         let torrent_bytes = torrent

@@ -58,13 +58,12 @@ impl CleanResume {
         let files = metadata
             .file_infos
             .iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(idx, file)| {
                 if file.attrs.padding {
                     Some(None)
                 } else {
-                    Some(Some(FileStamp::read(
-                        &shared.options.output_folder.join(&file.relative_filename),
-                    )?))
+                    Some(Some(FileStamp::read(&shared.file_path(idx, file))?))
                 }
             })
             .collect::<Option<_>>()?;
@@ -94,9 +93,7 @@ impl CleanResume {
             *state = None;
             return;
         };
-        let Some(current) =
-            FileStamp::read(&shared.options.output_folder.join(&file.relative_filename))
-        else {
+        let Some(current) = FileStamp::read(&shared.file_path(idx, file)) else {
             *state = None;
             return;
         };

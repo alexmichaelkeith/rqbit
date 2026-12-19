@@ -29,6 +29,8 @@ pub struct SerializedTorrent {
     torrent_bytes: Bytes,
     trackers: HashSet<String>,
     output_folder: PathBuf,
+    #[serde(default)]
+    renamed_files: crate::session::relocate::Renames,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +66,7 @@ impl SerializedTorrent {
 
         let opts = AddTorrentOptions {
             paused: self.is_paused,
+            renamed_files: self.renamed_files,
             tracker_tiers: self.tracker_override,
             file_priorities: self.file_priorities,
             initial_transfer_totals: self.totals,

@@ -68,6 +68,7 @@ mod peer_info_reader;
 mod piece_tracker;
 mod read_buf;
 mod session;
+pub use session::relocate::StorageEditError;
 mod session_persistence;
 pub mod session_stats;
 pub mod spawn_utils;

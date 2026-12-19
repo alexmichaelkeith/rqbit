@@ -130,6 +130,12 @@ impl<U: StorageFactory + ?Sized> StorageFactory for Box<U> {
 }
 
 pub trait TorrentStorage: Send + Sync {
+    /// Only the filesystem backend may exchange its files during a move.
+    #[doc(hidden)]
+    fn filesystem(&self) -> Option<&filesystem::FilesystemStorage> {
+        None
+    }
+
     // Create/open files etc.
     fn init(
         &mut self,
@@ -225,6 +231,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn preallocate_file(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
         (**self).preallocate_file(file_id, length)
+    }
+
+    fn filesystem(&self) -> Option<&filesystem::FilesystemStorage> {
+        (**self).filesystem()
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {

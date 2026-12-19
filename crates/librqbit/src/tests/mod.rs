@@ -5,5 +5,6 @@ mod e2e_padded_files;
 mod e2e_piece_requests;
 mod e2e_stream;
 mod piece_snapshot;
+mod storage_edits;
 pub mod test_util;
 pub(crate) mod tracker_lifecycle;

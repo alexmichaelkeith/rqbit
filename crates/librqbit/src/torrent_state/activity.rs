@@ -40,7 +40,7 @@ impl ActivityQueue {
         self.closing.store(true, Ordering::Release);
     }
 
-    pub(super) fn closing(&self) -> bool {
+    pub(crate) fn closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
 

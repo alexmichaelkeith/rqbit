@@ -1,5 +1,5 @@
 mod fs;
-mod opened_file;
+pub(crate) mod opened_file;
 mod preallocate;
 mod sparse;
 

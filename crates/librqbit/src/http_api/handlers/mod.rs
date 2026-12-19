@@ -3,6 +3,7 @@ mod dht;
 mod logging;
 mod other;
 mod playlist;
+mod storage;
 mod streaming;
 mod torrents;
 
@@ -37,6 +38,18 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
     }
 
     let apis = std::collections::BTreeMap::from([
+        (
+            "GET /torrents/{id_or_infohash}/storage",
+            "Get current disk paths",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/move",
+            "Move storage into a session subfolder",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/rename",
+            "Rename a local file within its torrent directory",
+        ),
         ("GET /", "list all available APIs"),
         ("GET /dht/stats", "DHT stats"),
         ("GET /dht/table", "DHT routing table"),
@@ -173,6 +186,7 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/dht/table", get(dht::h_dht_table))
         .route("/stats", get(torrents::h_session_stats))
         .route("/torrents", get(torrents::h_torrents_list))
+        .route("/torrents/{id}/storage", get(storage::get))
         .route(
             "/torrents/{id}/seed_limits",
             get(configure::h_get_seed_limits),
@@ -215,6 +229,8 @@ pub fn make_api_router(state: ApiState) -> Router {
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route("/torrents/{id}/move", post(storage::move_storage))
+            .route("/torrents/{id}/rename", post(storage::rename))
             .route(
                 "/torrents/{id}/seed_limits",
                 post(configure::h_set_seed_limits),
