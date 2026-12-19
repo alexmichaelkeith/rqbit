@@ -366,13 +366,16 @@ impl ManagedTorrent {
         let ManagedTorrentState::Paused(paused) = &mut state.state else {
             return Err(StorageEditError::Busy);
         };
-        paused.files = Box::new(FilesystemStorage {
+        *paused
+            .files
+            .filesystem_mut()
+            .ok_or(StorageEditError::Unsupported)? = FilesystemStorage {
             #[cfg(unix)]
             file_cache,
             output_folder: root.clone(),
             opened_files,
             renames: names.clone(),
-        });
+        };
         let mut renames = self.shared.renames.write();
         self.shared.options.output_folder.publish(root);
         *renames = names;

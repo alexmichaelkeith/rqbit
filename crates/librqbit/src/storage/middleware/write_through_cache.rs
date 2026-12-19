@@ -133,6 +133,17 @@ impl<U> WriteThroughCacheStorage<U> {
 }
 
 impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
+    fn filesystem(&self) -> Option<&crate::storage::filesystem::FilesystemStorage> {
+        self.underlying.filesystem()
+    }
+
+    fn filesystem_mut(&mut self) -> Option<&mut crate::storage::filesystem::FilesystemStorage> {
+        if let Some(cache) = self.lru.get_mut().as_mut() {
+            cache.clear();
+        }
+        self.underlying.filesystem_mut()
+    }
+
     fn pread_exact(
         &self,
         file_id: usize,

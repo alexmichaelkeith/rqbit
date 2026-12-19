@@ -90,12 +90,36 @@ pub struct SlowStorage<U> {
 
 fn sleep_from_reader(r: &Mutex<Box<dyn Iterator<Item = u64> + Send + Sync>>) {
     let mut g = r.lock();
-    let micros: u64 = g.next().unwrap();
+    let Some(micros) = g.next() else { return };
     let sl = Duration::from_micros(micros);
     std::thread::sleep(sl)
 }
 
+impl<U> SlowStorage<U> {
+    fn transfer(&self, underlying: Box<dyn TorrentStorage>) -> Box<dyn TorrentStorage> {
+        let take = |source: &Mutex<Box<dyn Iterator<Item = u64> + Send + Sync>>| {
+            Mutex::new(std::mem::replace(
+                &mut *source.lock(),
+                Box::new(std::iter::empty()),
+            ))
+        };
+        Box::new(SlowStorage {
+            underlying,
+            pwrite_all_bufread: take(&self.pwrite_all_bufread),
+            pread_exact_bufread: take(&self.pread_exact_bufread),
+        })
+    }
+}
+
 impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
+    fn filesystem(&self) -> Option<&crate::storage::filesystem::FilesystemStorage> {
+        self.underlying.filesystem()
+    }
+
+    fn filesystem_mut(&mut self) -> Option<&mut crate::storage::filesystem::FilesystemStorage> {
+        self.underlying.filesystem_mut()
+    }
+
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         sleep_from_reader(&self.pread_exact_bufread);
         self.underlying.pread_exact(file_id, offset, buf)
@@ -119,7 +143,14 @@ impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
-        anyhow::bail!("not implemented")
+        Ok(self.transfer(self.underlying.take()?))
+    }
+
+    fn reopen_for_recheck(
+        &self,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(self.transfer(self.underlying.reopen_for_recheck(metadata)?))
     }
 
     fn remove_directory_if_empty(&self, path: &std::path::Path) -> anyhow::Result<()> {

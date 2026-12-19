@@ -426,3 +426,89 @@ async fn storage_edits_recheck_and_delete_never_follow_substituted_parents() -> 
     session.stop().await;
     Ok(())
 }
+
+#[cfg(feature = "storage_middleware")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_keep_wrapped_cache_on_staging_rename_and_forced_disk_recheck()
+-> anyhow::Result<()> {
+    use crate::storage::{
+        StorageFactoryExt,
+        filesystem::FilesystemStorageFactory,
+        middleware::{
+            timing::TimingStorageFactory, write_through_cache::WriteThroughCacheStorageFactory,
+        },
+    };
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let (info, _) = v2_pair_info();
+    let data = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let factory = TimingStorageFactory::new(
+        "wrapped".into(),
+        WriteThroughCacheStorageFactory::new(128 * 1024, FilesystemStorageFactory::default()),
+    );
+    let session = Session::new_with_opts(
+        root.path().into(),
+        SessionOptions {
+            default_storage_factory: Some(factory.boxed()),
+            fastresume: true,
+            disable_trackers: true,
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(state.path().into()),
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(data),
+            Some(AddTorrentOptions {
+                paused: true,
+                incomplete_folder: Some("pending".into()),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("wrapped handle")?;
+    timeout(Duration::from_secs(5), t.wait_until_initialized()).await??;
+    t.with_state(|state| -> anyhow::Result<()> {
+        let crate::ManagedTorrentState::Paused(p) = state else {
+            anyhow::bail!("expected paused")
+        };
+        p.files.pwrite_all(0, 0, b"abc")?;
+        p.files.pwrite_all(2, 0, b"de")
+    })?;
+    t.force_recheck().await?;
+    timeout(Duration::from_secs(6), t.wait_until_completed()).await??;
+    assert_eq!(t.output_folder(), root.path().join("pair"));
+    assert!(!t.storage_move_failed());
+    session.rename_file(&t, 0, "nested/a".into()).await?;
+    session.unpause(&t).await?;
+    session.pause(&t).await?;
+    let path = t.file_path(0).context("path")?;
+    assert_eq!(fs::read(&path)?, b"abc");
+    t.with_state(|state| -> anyhow::Result<()> {
+        let crate::ManagedTorrentState::Paused(p) = state else {
+            anyhow::bail!("expected paused")
+        };
+        // A cached write stays visible until a recheck reopens the path.
+        p.files.pwrite_all(0, 0, b"abc")?;
+        fs::rename(&path, path.with_extension("old"))?;
+        fs::write(&path, b"bad")?;
+        let mut read = [0; 3];
+        p.files.pread_exact(0, 0, &mut read)?;
+        assert_eq!(&read, b"abc");
+        Ok(())
+    })?;
+    t.force_recheck().await?;
+    timeout(Duration::from_secs(5), t.wait_until_initialized()).await??;
+    assert!(!t.stats().finished);
+    assert_eq!(t.stats().progress_bytes, 2);
+    assert!(t.is_paused());
+    session.delete(t.id().into(), true).await?;
+    assert!(!path.exists());
+    assert_eq!(fs::read(path.with_extension("old"))?, b"abc");
+    session.stop().await;
+    Ok(())
+}

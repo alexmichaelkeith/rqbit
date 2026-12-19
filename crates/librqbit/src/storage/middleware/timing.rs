@@ -66,6 +66,14 @@ macro_rules! timeit {
 }
 
 impl<U: TorrentStorage> TorrentStorage for TimingStorage<U> {
+    fn filesystem(&self) -> Option<&crate::storage::filesystem::FilesystemStorage> {
+        self.underlying.filesystem()
+    }
+
+    fn filesystem_mut(&mut self) -> Option<&mut crate::storage::filesystem::FilesystemStorage> {
+        self.underlying.filesystem_mut()
+    }
+
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         let storage = &self.name;
         let len = buf.len();
@@ -107,6 +115,16 @@ impl<U: TorrentStorage> TorrentStorage for TimingStorage<U> {
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         Ok(Box::new(TimingStorage {
             underlying: self.underlying.take()?,
+            name: self.name.clone(),
+        }))
+    }
+
+    fn reopen_for_recheck(
+        &self,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(TimingStorage {
+            underlying: self.underlying.reopen_for_recheck(metadata)?,
             name: self.name.clone(),
         }))
     }

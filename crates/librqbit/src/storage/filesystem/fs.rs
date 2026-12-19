@@ -77,6 +77,10 @@ impl TorrentStorage for FilesystemStorage {
         Some(self)
     }
 
+    fn filesystem_mut(&mut self) -> Option<&mut FilesystemStorage> {
+        Some(self)
+    }
+
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         self.opened_files
             .get(file_id)

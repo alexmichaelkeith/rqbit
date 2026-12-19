@@ -136,6 +136,13 @@ pub trait TorrentStorage: Send + Sync {
         None
     }
 
+    /// Replace only the inner file handles. Middleware retains its own
+    /// configuration and can discard cached bytes before this exchange.
+    #[doc(hidden)]
+    fn filesystem_mut(&mut self) -> Option<&mut filesystem::FilesystemStorage> {
+        None
+    }
+
     // Create/open files etc.
     fn init(
         &mut self,
@@ -235,6 +242,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn filesystem(&self) -> Option<&filesystem::FilesystemStorage> {
         (**self).filesystem()
+    }
+
+    fn filesystem_mut(&mut self) -> Option<&mut filesystem::FilesystemStorage> {
+        (**self).filesystem_mut()
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
