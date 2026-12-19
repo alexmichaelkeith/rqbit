@@ -101,6 +101,7 @@ impl HttpApiClient {
                 incomplete_folder: opts.incomplete_folder,
                 sub_folder: opts.sub_folder,
                 list_only: Some(opts.list_only),
+                tracker_only_metadata: Some(opts.tracker_only_metadata),
                 initial_peers: opts.initial_peers.map(InitialPeers),
                 ..Default::default()
             };

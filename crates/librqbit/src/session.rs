@@ -421,6 +421,12 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub disable_trackers: bool,
 
+    /// Resolve a magnet using only trackers listed in that magnet. Suppresses
+    /// DHT, local discovery, caller peers and session tracker defaults until
+    /// the actual private flag can be checked.
+    #[serde(default)]
+    pub tracker_only_metadata: bool,
+
     #[serde(default)]
     pub ratelimits: LimitsConfig,
 
@@ -718,14 +724,33 @@ fn torrent_with_layers(
     }
 
     let mut w = Vec::new();
+    // Magnet tr parameters are individual tiers in the live handle.
+    // Preserve the same ordering in a list-only export and after restart.
+    let tiers = trackers.iter().map(std::slice::from_ref).collect_vec();
     let v = Tmp {
         info: bencode::raw_value::RawValue(info_bytes),
         announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
-        announce_list: &[trackers],
+        announce_list: &tiers,
         layers,
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
+}
+
+struct MetadataStats(crate::TransferTotals);
+
+impl tracker_comms::TorrentStatsProvider for MetadataStats {
+    fn get(&self) -> tracker_comms::TrackerCommsStats {
+        // Size is unknown before metadata arrives. Report a nonzero amount
+        // remaining so a lookup is never treated as a seed.
+        tracker_comms::TrackerCommsStats {
+            uploaded_bytes: self.0.uploaded_bytes,
+            downloaded_bytes: self.0.downloaded_bytes,
+            total_bytes: 1,
+            have_bytes: Some(0),
+            torrent_state: tracker_comms::TrackerCommsStatsState::Initializing,
+        }
+    }
 }
 
 pub(crate) struct CheckedIncomingConnection {
@@ -1602,28 +1627,53 @@ impl Session {
         } = add_res;
         let trackers = tiers.iter().flatten().cloned().collect_vec();
         let mut seen_peers = Vec::new();
-        let metadata = match metadata {
-            Some(metadata) => metadata,
-            None => {
-                let peer_rx = self
-                    .make_peer_rx(
-                        info_hash,
-                        if opts.disable_trackers {
-                            Vec::new()
-                        } else {
-                            trackers.clone()
-                        },
-                        false,
-                        opts.force_tracker_interval,
-                        opts.initial_peers.clone().unwrap_or_default(),
-                        opts.disable_trackers,
-                    )
-                    .context(
-                        "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
-                    )?;
+        let known = metadata
+            .is_none()
+            .then(|| self.get(info_hash.into()))
+            .flatten();
+        let metadata = match (metadata, known) {
+            (Some(metadata), _) => metadata,
+            (None, Some(existing)) => {
+                // Re-adding either identity of a private hybrid must never
+                // disclose the hash to discovery or to new magnet trackers.
+                let metadata = existing
+                    .metadata
+                    .load_full()
+                    .context("no managed metadata")?;
+                if expected_v2.is_some() && expected_v2 != metadata.v2_info_hash() {
+                    bail!("magnet v2 identity does not match managed torrent");
+                }
+                if !opts.list_only {
+                    return Ok(AddTorrentResponse::AlreadyManaged(existing.id(), existing));
+                }
+                // Share the validated info and layers only. The original file
+                // may carry a private tracker passkey outside the info dict.
+                #[derive(serde::Deserialize)]
+                struct Layers {
+                    #[serde(rename = "piece layers")]
+                    layers: Option<std::collections::BTreeMap<ByteBufOwned, ByteBufOwned>>,
+                }
+                let layers: Layers =
+                    bencode::from_bytes(&metadata.torrent_bytes).map_err(|e| e.into_kind())?;
+                let bytes =
+                    torrent_with_layers(&metadata.info_bytes, &trackers, layers.layers.as_ref())?;
+                TorrentMetadata::parse(bytes)?.1
+            }
+            (None, None) => {
+                if opts.tracker_only_metadata {
+                    opts.initial_peers = None;
+                }
+                let (peer_rx, monitor) = self.magnet_peers(info_hash, tiers.clone(), &opts);
+                let peer_rx = peer_rx.context("no permitted way to resolve magnet metadata")?;
                 let resolved = self
                     .resolve_magnet(info_hash, expected_v2, peer_rx, &trackers, opts.peer_opts)
-                    .await?;
+                    .await;
+                // Retire our temporary registration before the live handle's
+                // started event. A late stop could unregister the download.
+                if let Some(monitor) = monitor {
+                    monitor.stop().await;
+                }
+                let resolved = resolved?;
                 // Never retain discovery streams or untrusted peers after learning private=1.
                 if !resolved.metadata.info.info().private {
                     seen_peers = resolved.seen_peers;
@@ -2044,6 +2094,55 @@ impl Session {
             self.resolver.clone(),
         ));
         live.start_trackers(comms, tiers, private)
+    }
+
+    fn magnet_peers(
+        &self,
+        info_hash: Id20,
+        mut tiers: Vec<Vec<url::Url>>,
+        opts: &AddTorrentOptions,
+    ) -> (Option<PeerStream>, Option<tracker_comms::TrackerHandle>) {
+        let other = if opts.tracker_only_metadata {
+            None
+        } else {
+            tiers.extend(self.trackers.iter().cloned().map(|t| vec![t]));
+            merge_two_optional_streams(
+                self.discovery(info_hash, false),
+                opts.initial_peers
+                    .clone()
+                    .filter(|p| !p.is_empty())
+                    .map(|peers| futures::stream::iter(peers).boxed()),
+            )
+        };
+        if self.disable_trackers || opts.disable_trackers {
+            return (other, None);
+        }
+        if self.connector.uses_proxy() {
+            for tier in &mut tiers {
+                tier.retain(|url| url.scheme() != "udp");
+            }
+        }
+        let comms = Arc::new(TrackerComms::new(
+            info_hash,
+            self.peer_id,
+            Box::new(MetadataStats(opts.initial_transfer_totals)),
+            opts.force_tracker_interval,
+            self.announce_port_tx.subscribe(),
+            self.tracker_client.clone(),
+            self.udp_tracker_client.clone(),
+            self.resolver.clone(),
+        ));
+        let Some((trackers, monitor)) = comms.start_tiers(
+            tiers,
+            opts.tracker_only_metadata,
+            self.cancellation_token.child_token(),
+        ) else {
+            return (other, None);
+        };
+        (
+            merge_two_optional_streams(other, Some(trackers)),
+            Some(monitor),
+        )
     }
 
     // Get a peer stream from both DHT and trackers.

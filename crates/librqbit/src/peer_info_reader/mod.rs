@@ -283,6 +283,17 @@ impl PeerConnectionHandler for Handler {
         anyhow::bail!("the peer is not supposed to be requesting chunks")
     }
 
+    fn update_my_extended_handshake(
+        &self,
+        handshake: &mut ExtendedHandshake<ByteBuf>,
+    ) -> anyhow::Result<()> {
+        // Metadata connections end as soon as the info dictionary is
+        // available. Its private flag is unknown throughout this handshake.
+        handshake.m.ut_pex = None;
+        handshake.m.ut_holepunch = None;
+        Ok(())
+    }
+
     fn on_extended_handshake(
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,

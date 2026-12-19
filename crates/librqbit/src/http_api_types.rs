@@ -27,6 +27,7 @@ pub struct TorrentAddQueryParams {
     // Will force interpreting the content as a URL.
     pub is_url: Option<bool>,
     pub list_only: Option<bool>,
+    pub tracker_only_metadata: Option<bool>,
 }
 
 impl Serialize for OnlyFiles {
@@ -106,6 +107,7 @@ impl TorrentAddQueryParams {
             incomplete_folder: self.incomplete_folder,
             sub_folder: self.sub_folder,
             list_only: self.list_only.unwrap_or(false),
+            tracker_only_metadata: self.tracker_only_metadata.unwrap_or(false),
             initial_peers: self.initial_peers.map(|i| i.0),
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: self.peer_connect_timeout.map(Duration::from_secs),

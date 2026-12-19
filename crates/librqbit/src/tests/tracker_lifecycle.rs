@@ -93,7 +93,12 @@ async fn expect(
     let fields = url
         .query_pairs()
         .collect::<std::collections::HashMap<_, _>>();
-    ensure!(url.path() == path, "unexpected tracker {}", url.path());
+    ensure!(
+        url.path() == path,
+        "expected {event} at {path}, saw {:?} at {}",
+        fields.get("event"),
+        url.path()
+    );
     if event.is_empty() {
         assert!(!fields.contains_key("event"));
     } else {
@@ -2254,5 +2259,190 @@ async fn peer_snapshot_reports_encrypted_partial_seed_and_download_directions() 
     .await?;
     client.stop().await;
     server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_duplicate_private_hybrid_never_rediscovers_or_exports_saved_trackers()
+-> anyhow::Result<()> {
+    let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let root = tempfile::tempdir()?;
+    let session = Session::new_with_opts(root.path().into(), isolated()).await?;
+    let data = metainfo(&format!("http://{}/private-original", trap.local_addr()?));
+    let h = session
+        .add_torrent(
+            AddTorrent::from_bytes(data),
+            Some(AddTorrentOptions {
+                paused: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("managed")?;
+    h.wait_until_initialized().await?;
+    let id = h.with_metadata(|m| m.v2_info_hash())?.context("v2")?;
+    for xt in [
+        format!("urn:btih:{}", h.info_hash().as_string()),
+        format!("urn:btmh:1220{}", hex::encode(id.0)),
+    ] {
+        let uri = format!(
+            "magnet:?xt={xt}&tr=http://{}/unexpected",
+            trap.local_addr()?
+        );
+        let response = timeout(
+            Duration::from_secs(2),
+            session.add_torrent(AddTorrent::from_url(uri.clone()), None),
+        )
+        .await??;
+        assert!(matches!(response,crate::AddTorrentResponse::AlreadyManaged(n,_) if n==h.id()));
+        let result = timeout(
+            Duration::from_secs(2),
+            session.add_torrent(
+                AddTorrent::from_url(uri),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await??;
+        let crate::AddTorrentResponse::ListOnly(listed) = result else {
+            anyhow::bail!("list only")
+        };
+        assert!(listed.info.info().private);
+        assert!(listed.seen_peers.is_empty());
+        assert_eq!(listed.info.v2.as_ref().unwrap().info_hash, id);
+        assert!(!String::from_utf8_lossy(&listed.torrent_bytes).contains("private-original"));
+    }
+    let mut invalid = id.0;
+    invalid[31] ^= 1;
+    let uri = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(invalid));
+    assert!(
+        session
+            .add_torrent(AddTorrent::from_url(uri), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(120), trap.accept())
+            .await
+            .is_err()
+    );
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn magnet_tracker_only_respects_tiers_and_retires_lookup_before_live_announce()
+-> anyhow::Result<()> {
+    let (info, hash) = v2_pair_info();
+    let data = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    std::fs::create_dir(src.path().join("pair"))?;
+    std::fs::write(src.path().join("pair/a"), b"abc")?;
+    std::fs::write(src.path().join("pair/b"), b"de")?;
+    let seed = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                mode: crate::ListenerMode::TcpOnly,
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    let s = seed
+        .add_torrent(
+            AddTorrent::from_bytes(data),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seeder")?;
+    timeout(Duration::from_secs(6), s.wait_until_completed()).await??;
+    let fake = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let base = format!("http://{}", fake.local_addr()?);
+    let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(tracker(fake, seed.listen_addr().unwrap().port(), tx));
+    let client = Session::new_with_opts(
+        dst.path().into(),
+        SessionOptions {
+            trackers: [Url::parse(&format!("{base}/global"))?]
+                .into_iter()
+                .collect(),
+            ..isolated()
+        },
+    )
+    .await?;
+    let uri = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash.0));
+    let options = || {
+        Some(AddTorrentOptions {
+            paused: true,
+            tracker_only_metadata: true,
+            initial_peers: Some(vec![trap.local_addr().unwrap()]),
+            ..Default::default()
+        })
+    };
+    // Session defaults and explicit peers cannot substitute for missing tr.
+    assert!(
+        timeout(
+            Duration::from_secs(2),
+            client.add_torrent(AddTorrent::from_url(uri.clone()), options())
+        )
+        .await?
+        .is_err()
+    );
+    let uri = format!("{uri}&tr={base}/unavailable&tr={base}/backup");
+    let h = timeout(
+        Duration::from_secs(10),
+        client.add_torrent(AddTorrent::from_url(uri), options()),
+    )
+    .await??
+    .into_handle()
+    .context("client")?;
+    expect(&mut seen, "/unavailable", "started", 0, 1).await?;
+    expect(&mut seen, "/backup", "started", 0, 1).await?;
+    let stopped = seen
+        .try_recv()
+        .context("lookup stop must be acknowledged before returning")?;
+    assert_eq!(stopped.path(), "/backup");
+    assert!(
+        stopped
+            .query_pairs()
+            .any(|(key, value)| key == "event" && value == "stopped")
+    );
+    h.wait_until_initialized().await?;
+    let tiers = h.with_metadata(|meta| {
+        bencode::from_bytes::<librqbit_core::v2::TorrentMetaV2>(&meta.torrent_bytes)
+            .unwrap()
+            .announce_list
+    })?;
+    assert_eq!(tiers.len(), 2);
+    assert!(tiers.iter().all(|tier| tier.len() == 1));
+    assert!(
+        timeout(Duration::from_millis(100), trap.accept())
+            .await
+            .is_err()
+    );
+    client.unpause(&h).await?;
+    expect(&mut seen, "/unavailable", "started", 0, 5).await?;
+    expect(&mut seen, "/backup", "started", 0, 5).await?;
+    // A public torrent starts a new announce at tier one. A private
+    // torrent would instead keep using the last working tier.
+    expect(&mut seen, "/unavailable", "started", 5, 0).await?;
+    expect(&mut seen, "/backup", "completed", 5, 0).await?;
+    client.stop().await;
+    expect(&mut seen, "/backup", "stopped", 5, 0).await?;
+    seed.stop().await;
+    server.abort();
     Ok(())
 }
