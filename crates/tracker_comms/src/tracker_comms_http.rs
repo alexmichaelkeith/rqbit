@@ -20,6 +20,7 @@ pub enum TrackerRequestEvent {
     Stopped,
     #[allow(dead_code)]
     Completed,
+    Paused,
 }
 
 pub struct TrackerRequest<'a> {
@@ -145,6 +146,7 @@ pub struct TrackerResponse<'a> {
     pub tracker_id: Option<ByteBuf<'a>>,
     pub incomplete: Option<u64>,
     pub downloaded: Option<u64>,
+    pub downloaders: Option<u64>,
     #[serde(default, borrow)]
     pub peers: Peers<'a, SocketAddrV4>,
     #[serde(default, borrow)]
@@ -174,6 +176,7 @@ impl TrackerRequest<'_> {
                     TrackerRequestEvent::Started => "started",
                     TrackerRequestEvent::Stopped => "stopped",
                     TrackerRequestEvent::Completed => "completed",
+                    TrackerRequestEvent::Paused => "paused",
                 }
             )
             .unwrap();

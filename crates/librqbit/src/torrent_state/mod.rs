@@ -366,6 +366,12 @@ impl ManagedTorrent {
             .set_download_bps(config.rates.download_bps);
     }
 
+    /// Request a fresh announce, honoring the tracker's minimum interval.
+    /// Returns false if the torrent is paused or has no active trackers.
+    pub fn reannounce(&self) -> bool {
+        self.live().is_some_and(|live| live.reannounce())
+    }
+
     /// Refresh counts on the active announce endpoint without contacting backup trackers.
     pub async fn scrape_tracker(&self) -> Result<crate::TrackerCounts, crate::ScrapeError> {
         let scrape = self

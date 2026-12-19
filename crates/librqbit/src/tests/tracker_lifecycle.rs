@@ -94,7 +94,11 @@ async fn expect(
         .query_pairs()
         .collect::<std::collections::HashMap<_, _>>();
     ensure!(url.path() == path, "unexpected tracker {}", url.path());
-    assert_eq!(fields["event"], event);
+    if event.is_empty() {
+        assert!(!fields.contains_key("event"));
+    } else {
+        assert_eq!(fields["event"], event);
+    }
     assert_eq!(fields["downloaded"], downloaded.to_string());
     assert_eq!(fields["left"], left.to_string());
     assert_eq!(fields["uploaded"], "0");
@@ -1206,5 +1210,60 @@ async fn holepunch_wire_negotiates_per_peer_ids_and_excludes_private_torrents() 
         session.delete(t.id().into(), false).await?;
     }
     session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_seed_announces_paused_with_nonzero_left_even_on_refresh() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (info, _) = v2_pair_info();
+    let mut torrent = metainfo(&format!("http://{}", listener.local_addr()?));
+    let start = torrent.windows(6).position(|w| w == b"4:info").unwrap() + 6;
+    torrent.truncate(start);
+    torrent.extend(info);
+    torrent.extend(b"12:piece layersdee");
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(tracker(listener, 0, tx));
+    let destination = tempfile::tempdir()?;
+    std::fs::create_dir(destination.path().join("pair"))?;
+    std::fs::write(destination.path().join("pair/a"), b"abc")?;
+    let session = Session::new_with_opts(destination.path().into(), isolated()).await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                only_files: Some(vec![0]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("partial seed")?;
+    expect(&mut seen, "/unavailable", "paused", 0, 2).await?;
+    expect(&mut seen, "/backup", "paused", 0, 2).await?;
+    assert_eq!(handle.stats().progress_bytes, 3);
+    assert_eq!(handle.stats().total_bytes, 3);
+    assert!(handle.reannounce());
+    // A public announce list retries its first tier on each refresh.
+    expect(&mut seen, "/unavailable", "paused", 0, 2).await?;
+    expect(&mut seen, "/backup", "paused", 0, 2).await?;
+    // File 1 is the implicit alignment gap between the two payload files.
+    session
+        .update_only_files(&handle, &[0, 2].into_iter().collect())
+        .await?;
+    expect(&mut seen, "/unavailable", "started", 0, 2).await?;
+    expect(&mut seen, "/backup", "", 0, 2).await?;
+    session
+        .update_only_files(&handle, &[0].into_iter().collect())
+        .await?;
+    expect(&mut seen, "/unavailable", "paused", 0, 2).await?;
+    expect(&mut seen, "/backup", "paused", 0, 2).await?;
+    session.pause(&handle).await?;
+    expect(&mut seen, "/backup", "stopped", 0, 2).await?;
+    assert!(!handle.reannounce());
+    session.stop().await;
+    server.abort();
     Ok(())
 }

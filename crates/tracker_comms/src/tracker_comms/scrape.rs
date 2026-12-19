@@ -19,6 +19,7 @@ pub struct TrackerCounts {
     pub leechers: Option<u64>,
     #[serde(alias = "downloaded")]
     pub completed: Option<u64>,
+    pub downloaders: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -150,13 +151,16 @@ mod tests {
         assert!(scrape_url(&url, hash).is_err());
         let mut body = b"d5:filesd20:".to_vec();
         body.extend(hash.0);
-        body.extend_from_slice(b"d8:completei15e10:downloadedi21e10:incompletei3eeee");
+        body.extend_from_slice(
+            b"d8:completei15e10:downloadedi21e11:downloadersi1e10:incompletei3eeee",
+        );
         assert_eq!(
             parse(&body, hash).unwrap(),
             TrackerCounts {
                 seeders: Some(15),
                 leechers: Some(3),
-                completed: Some(21)
+                completed: Some(21),
+                downloaders: Some(1)
             }
         );
         assert!(parse(&body, Id20::new([2; 20])).is_err());

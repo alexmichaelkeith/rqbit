@@ -76,6 +76,7 @@ pub enum TrackerCommsStatsState {
     None,
     Initializing,
     Paused,
+    PartialSeed,
     Live,
 }
 
@@ -121,11 +122,17 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 pub struct TrackerHandle {
     pub scrape: TrackerScrape,
     completed: Arc<Notify>,
+    refresh: Arc<Notify>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl TrackerHandle {
+    /// Request an ordinary announce. Coalesce requests during the minimum interval.
+    pub fn reannounce(&self) {
+        self.refresh.notify_one();
+    }
+
     pub fn completed(&self) {
         self.completed.notify_one();
     }
@@ -343,6 +350,7 @@ impl TrackerComms {
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let completed = Arc::new(Notify::new());
+        let refresh = Arc::new(Notify::new());
         let initially_complete = self.stats.get().is_completed();
         let scraper = TrackerScrape {
             comms: self.clone(),
@@ -352,6 +360,7 @@ impl TrackerComms {
         let task = tokio::spawn({
             let active_url = scraper.active.clone();
             let completed = completed.clone();
+            let refresh = refresh.clone();
             let stop = stop.clone();
             async move {
                 self.monitor(
@@ -360,6 +369,7 @@ impl TrackerComms {
                     tx,
                     stop,
                     completed,
+                    refresh,
                     initially_complete,
                     active_url,
                 )
@@ -376,6 +386,7 @@ impl TrackerComms {
             TrackerHandle {
                 scrape: scraper,
                 completed,
+                refresh,
                 stop,
                 task,
             },
@@ -390,6 +401,7 @@ impl TrackerComms {
         tx: tokio::sync::mpsc::Sender<SocketAddr>,
         stop: CancellationToken,
         completed: Arc<Notify>,
+        refresh: Arc<Notify>,
         mut completion_sent: bool,
         active_url: Arc<parking_lot::Mutex<Option<Url>>>,
     ) {
@@ -505,6 +517,10 @@ impl TrackerComms {
                     .unwrap_or(response.interval.regular);
                 tokio::select! {
                     _ = completed.notified(), if !completion_sent => {}
+                    _ = async {
+                        tokio::time::sleep_until(sent + response.interval.minimum).await;
+                        refresh.notified().await
+                    } => {}
                     _ = Self::sleep_until_interval_or_port_change(
                         &mut port_rx, regular, Some(sent), response.interval.minimum,
                     ) => {}
@@ -574,6 +590,13 @@ impl TrackerComms {
         announce_port: u16,
     ) -> anyhow::Result<AnnounceResponse> {
         let stats = self.stats.get();
+        let event = if matches!(stats.torrent_state, TrackerCommsStatsState::PartialSeed)
+            && !matches!(event, Some(Event::Stopped | Event::Completed))
+        {
+            Some(Event::Paused)
+        } else {
+            event
+        };
         let request = tracker_comms_http::TrackerRequest {
             info_hash: &self.info_hash,
             peer_id: &self.peer_id,
@@ -627,6 +650,7 @@ impl TrackerComms {
                 seeders: response.complete,
                 leechers: response.incomplete,
                 completed: response.downloaded,
+                downloaders: response.downloaders,
             },
             warning: response
                 .warning_message
@@ -665,6 +689,7 @@ impl TrackerComms {
                 Some(Event::Started) => EVENT_STARTED,
                 Some(Event::Completed) => EVENT_COMPLETED,
                 Some(Event::Stopped) => EVENT_STOPPED,
+                Some(Event::Paused) => EVENT_NONE,
             },
             key: self.key,
             port: announce_port,
@@ -675,6 +700,7 @@ impl TrackerComms {
                 seeders: Some(response.seeders.into()),
                 leechers: Some(response.leechers.into()),
                 completed: None,
+                downloaders: None,
             },
             warning: None,
             peers: response.addrs,

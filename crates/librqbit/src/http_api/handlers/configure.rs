@@ -77,3 +77,13 @@ pub async fn h_scrape_tracker(
         })?;
     Ok(Json(counts))
 }
+
+pub async fn h_reannounce(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    if !state.api.mgr_handle(id)?.reannounce() {
+        return Err((axum::http::StatusCode::CONFLICT, "No active tracker").into());
+    }
+    Ok((axum::http::StatusCode::ACCEPTED, Json(EmptyJsonResponse {})))
+}

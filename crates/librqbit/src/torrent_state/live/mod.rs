@@ -244,6 +244,7 @@ impl TorrentStateLive {
         let up_speed_estimator = SpeedEstimator::default();
 
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
+        let selected_complete = paused.chunk_tracker.is_finished();
         let lengths = *paused.chunk_tracker.get_lengths();
 
         // TODO: make it configurable
@@ -287,6 +288,7 @@ impl TorrentStateLive {
             files: paused.files,
             stats: Arc::new(AtomicStats {
                 have_bytes: AtomicU64::new(have_bytes),
+                selected_complete: AtomicBool::new(selected_complete),
                 ..Default::default()
             }),
             trackers: Default::default(),
@@ -871,6 +873,7 @@ impl TorrentStateLive {
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
+        self.selection_finished(hns.finished());
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }
@@ -932,6 +935,7 @@ impl TorrentStateLive {
 
         let chunks = locked.get_chunks()?;
         if chunks.is_finished() {
+            self.selection_finished(true);
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
@@ -1332,6 +1336,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
+        if self.state.is_finished_and_no_active_streams() {
+            handshake.upload_only = Some(1);
+        }
         if self.state.metadata.info.info().private {
             handshake.m.ut_pex = None;
             handshake.m.ut_metadata = None;

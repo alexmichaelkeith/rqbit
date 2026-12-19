@@ -62,6 +62,7 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
             "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
             "GET /torrents/{id_or_infohash}/limits": "Get the torrent's peer and transfer limits",
             "POST /torrents/{id_or_infohash}/limits": "Set the torrent's peer limit and transfer rates in bytes per second",
+            "POST /torrents/{id_or_infohash}/reannounce":"Request a fresh tracker announce",
             "POST /torrents/{id_or_infohash}/scrape": "Request swarm counts from the active tracker",
             "POST /torrents/{id_or_infohash}/pause": "Pause torrent",
             "POST /torrents/{id_or_infohash}/start": "Resume torrent",
@@ -117,6 +118,7 @@ pub fn make_api_router(state: ApiState) -> Router {
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route("/torrents/{id}/reannounce", post(configure::h_reannounce))
             .route("/torrents/{id}/scrape", post(configure::h_scrape_tracker))
             .route(
                 "/torrents/{id}/limits",

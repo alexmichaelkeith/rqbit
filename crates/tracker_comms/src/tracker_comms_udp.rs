@@ -224,6 +224,7 @@ impl Response {
                 Response::Scrape(crate::TrackerCounts {
                     seeders: Some(seeders.into()),
                     completed: Some(completed.into()),
+                    downloaders: None,
                     leechers: Some(leechers.into()),
                 })
             }

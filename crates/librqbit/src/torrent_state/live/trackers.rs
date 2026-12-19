@@ -34,7 +34,13 @@ impl TorrentStatsProvider for TrackerStats {
             downloaded_bytes: self.transfers.downloaded.load(Ordering::Relaxed),
             total_bytes: self.total,
             have_bytes: Some(self.live.have_bytes.load(Ordering::Acquire)),
-            torrent_state: TrackerCommsStatsState::Live,
+            torrent_state: if self.live.selected_complete.load(Ordering::Acquire)
+                && self.live.have_bytes.load(Ordering::Acquire) < self.total
+            {
+                TrackerCommsStatsState::PartialSeed
+            } else {
+                TrackerCommsStatsState::Live
+            },
         }
     }
 
@@ -42,6 +48,7 @@ impl TorrentStatsProvider for TrackerStats {
         let mut reports = self.reports.write();
         if let Some(old) = reports.get(url) {
             status.counts.completed = status.counts.completed.or(old.counts.completed);
+            status.counts.downloaders = status.counts.downloaders.or(old.counts.downloaders);
             status.counts.seeders = status.counts.seeders.or(old.counts.seeders);
             status.counts.leechers = status.counts.leechers.or(old.counts.leechers);
         }
@@ -67,6 +74,26 @@ impl TorrentStatsProvider for TrackerStats {
 }
 
 impl TorrentStateLive {
+    pub(crate) fn reannounce(&self) -> bool {
+        if let Some(tracker) = self.trackers.lock().as_ref() {
+            tracker.reannounce();
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn selection_finished(&self, finished: bool) {
+        if self
+            .stats
+            .selected_complete
+            .swap(finished, Ordering::AcqRel)
+            != finished
+            && self.get_approx_have_bytes() < self.metadata.payload_length()
+        {
+            self.reannounce();
+        }
+    }
+
     pub(crate) fn tracker_stats(&self) -> Box<dyn TorrentStatsProvider> {
         Box::new(TrackerStats {
             transfers: self.shared.transfers.clone(),
