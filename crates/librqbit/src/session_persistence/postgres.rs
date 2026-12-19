@@ -115,17 +115,47 @@ impl PostgresSessionStorage {
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS renamed_files TEXT NOT NULL DEFAULT '{}'"
         );
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS final_output TEXT");
+        exec!(
+            "CREATE TABLE IF NOT EXISTS rqbit_session_totals (
+                singleton BOOLEAN PRIMARY KEY CHECK(singleton),
+                uploaded_bytes BIGINT NOT NULL, downloaded_bytes BIGINT NOT NULL)"
+        );
+        exec!("INSERT INTO rqbit_session_totals (singleton, uploaded_bytes, downloaded_bytes)
+               SELECT TRUE, COALESCE(SUM(uploaded_bytes),0)::BIGINT, COALESCE(SUM(downloaded_bytes),0)::BIGINT
+               FROM torrents ON CONFLICT(singleton) DO NOTHING");
         Ok(Self { pool })
     }
 }
 
 #[async_trait::async_trait]
 impl SessionPersistenceStore for PostgresSessionStorage {
+    async fn session_totals(&self) -> anyhow::Result<crate::TransferTotals> {
+        let (up, down): (i64, i64) = sqlx::query_as(
+            "SELECT uploaded_bytes,downloaded_bytes FROM rqbit_session_totals WHERE singleton",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(crate::TransferTotals {
+            uploaded_bytes: up.try_into()?,
+            downloaded_bytes: down.try_into()?,
+        })
+    }
+
     async fn checkpoint(
         &self,
         snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
+        session: crate::TransferTotals,
     ) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE rqbit_session_totals SET uploaded_bytes=GREATEST(uploaded_bytes,$1),
+                     downloaded_bytes=GREATEST(downloaded_bytes,$2)
+                     WHERE singleton AND (uploaded_bytes<$1 OR downloaded_bytes<$2)",
+        )
+        .bind(i64::try_from(session.uploaded_bytes)?)
+        .bind(i64::try_from(session.downloaded_bytes)?)
+        .execute(&mut *transaction)
+        .await?;
         for &(id, hash, totals, seed_time_ms) in snapshots {
             sqlx::query("UPDATE torrents SET uploaded_bytes = GREATEST(uploaded_bytes, $3),
                          downloaded_bytes = GREATEST(downloaded_bytes, $4),seed_time_ms = GREATEST(seed_time_ms, $5)

@@ -23,6 +23,8 @@ use super::{SerializedTorrent, SessionPersistenceStore};
 
 #[derive(Serialize, Deserialize, Default)]
 struct SerializedSessionDatabase {
+    #[serde(default)]
+    session: Option<crate::TransferTotals>,
     torrents: HashMap<usize, SerializedTorrent>,
 }
 
@@ -267,13 +269,42 @@ impl BitVFactory for JsonSessionPersistenceStore {
 
 #[async_trait]
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
+    async fn session_totals(&self) -> anyhow::Result<crate::TransferTotals> {
+        let mut db = self.db_content.write().await;
+        if let Some(totals) = db.session {
+            return Ok(totals);
+        }
+        // One-time migration. Older stores only know about still-managed
+        // torrents. Never add those counters a second time after a restart.
+        let mut totals = crate::TransferTotals::default();
+        for t in db.torrents.values() {
+            totals.uploaded_bytes = totals
+                .uploaded_bytes
+                .saturating_add(t.totals.uploaded_bytes);
+            totals.downloaded_bytes = totals
+                .downloaded_bytes
+                .saturating_add(t.totals.downloaded_bytes);
+        }
+        db.session = Some(totals);
+        Ok(totals)
+    }
+
     async fn checkpoint(
         &self,
         snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
+        session: crate::TransferTotals,
     ) -> anyhow::Result<()> {
         let mut dirty = false;
         {
             let mut db = self.db_content.write().await;
+            let totals = db.session.get_or_insert_default();
+            if session.downloaded_bytes > totals.downloaded_bytes
+                || session.uploaded_bytes > totals.uploaded_bytes
+            {
+                totals.downloaded_bytes = totals.downloaded_bytes.max(session.downloaded_bytes);
+                totals.uploaded_bytes = totals.uploaded_bytes.max(session.uploaded_bytes);
+                dirty = true;
+            }
             for &(id, hash, totals, seed_time_ms) in snapshots {
                 let Some(t) = db.torrents.get_mut(&id) else {
                     continue;

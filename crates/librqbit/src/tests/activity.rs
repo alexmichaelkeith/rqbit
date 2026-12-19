@@ -326,3 +326,99 @@ async fn preallocate_does_not_truncate_an_unexpected_longer_file() -> anyhow::Re
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_transfer_totals_keep_removed_payload_across_restarts() -> anyhow::Result<()> {
+    use crate::{ListenerMode, ListenerOptions, SessionPersistenceConfig, TransferTotals};
+    use std::net::Ipv4Addr;
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let source = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let db = tempfile::tempdir()?;
+    let mut bytes = fixture("data");
+    let marker = b"7:privatei1e";
+    let pos = bytes
+        .windows(marker.len())
+        .position(|part| part == marker)
+        .unwrap();
+    bytes.drain(pos..pos + marker.len());
+    let open = |seed: bool| {
+        let root = if seed { source.path() } else { dir.path() };
+        let folder = if seed { state.path() } else { db.path() };
+        Session::new_with_opts(
+            root.into(),
+            SessionOptions {
+                disable_trackers: true,
+                listen: seed.then(|| ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    ..Default::default()
+                }),
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(folder.into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    std::fs::write(source.path().join("data"), b"abc")?;
+    let seed = open(true).await?;
+    let seeder = seed
+        .add_torrent(
+            AddTorrent::from_bytes(bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seed")?;
+    timeout(Duration::from_secs(5), seeder.wait_until_completed()).await??;
+    let client = open(false).await?;
+    let download = client
+        .add_torrent(
+            AddTorrent::from_bytes(bytes),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![seed.listen_addr().context("port")?]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("client")?;
+    timeout(Duration::from_secs(10), download.wait_until_completed()).await??;
+    until(|| seed.transfer_totals().uploaded_bytes == 3).await;
+    assert_eq!(client.transfer_totals().downloaded_bytes, 3);
+    assert_eq!(std::fs::read(dir.path().join("data"))?, b"abc");
+    seed.delete(seeder.id().into(), false).await?;
+    client.delete(download.id().into(), false).await?;
+    tokio::join!(client.stop(), seed.stop());
+    drop((client, download, seed, seeder));
+    for _ in 0..2 {
+        let client = open(false).await?;
+        let seed = open(true).await?;
+        assert_eq!(
+            client.stats_snapshot().all_time,
+            TransferTotals {
+                uploaded_bytes: 0,
+                downloaded_bytes: 3
+            }
+        );
+        assert_eq!(
+            seed.stats_snapshot().all_time,
+            TransferTotals {
+                uploaded_bytes: 3,
+                downloaded_bytes: 0
+            }
+        );
+        assert_eq!(client.stats_snapshot().counters.fetched_bytes, 0);
+        assert_eq!(seed.stats_snapshot().counters.uploaded_bytes, 0);
+        let mut text = String::new();
+        client.stats_snapshot().as_prometheus(&mut text);
+        assert!(text.contains("rqbit_all_time_downloaded_bytes 3\n"));
+        tokio::join!(client.stop(), seed.stop());
+    }
+    Ok(())
+}

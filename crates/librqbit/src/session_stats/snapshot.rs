@@ -11,6 +11,7 @@ use super::SessionStats;
 #[derive(Debug, Serialize)]
 pub struct SessionStatsSnapshot {
     pub counters: SessionCountersSnapshot,
+    pub all_time: crate::TransferTotals,
     pub download_speed: Speed,
     pub upload_speed: Speed,
     pub peers: AggregatePeerStats,
@@ -24,6 +25,7 @@ impl From<(&SessionStats, ConnectStatsSnapshot)> for SessionStatsSnapshot {
             download_speed: s.down_speed_estimator.mbps().into(),
             upload_speed: s.up_speed_estimator.mbps().into(),
             counters: s.counters.snapshot(),
+            all_time: s.transfer_totals(),
             peers: s.peers.snapshot(),
             uptime_seconds: s.startup_time.elapsed().as_secs(),
             connections: c,
@@ -48,6 +50,16 @@ impl SessionStatsSnapshot {
             }};
         }
 
+        m!(
+            counter,
+            rqbit_all_time_downloaded_bytes,
+            self.all_time.downloaded_bytes
+        );
+        m!(
+            counter,
+            rqbit_all_time_uploaded_bytes,
+            self.all_time.uploaded_bytes
+        );
         m!(counter, rqbit_fetched_bytes, self.counters.fetched_bytes);
         m!(counter, rqbit_uploaded_bytes, self.counters.uploaded_bytes);
         m!(

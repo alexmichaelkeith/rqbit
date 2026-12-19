@@ -20,6 +20,8 @@ gen_stats!(SessionCountersAtomic SessionCountersSnapshot, [
 ], []);
 
 pub struct SessionStats {
+    /// Totals that predate this session's speed estimators.
+    pub previous: crate::TransferTotals,
     pub counters: SessionCountersAtomic,
     pub peers: Arc<AggregatePeerStatsAtomic>,
     pub down_speed_estimator: SpeedEstimator,
@@ -28,8 +30,22 @@ pub struct SessionStats {
 }
 
 impl SessionStats {
+    fn transfer_totals(&self) -> crate::TransferTotals {
+        crate::TransferTotals {
+            downloaded_bytes: self
+                .previous
+                .downloaded_bytes
+                .saturating_add(self.counters.fetched_bytes.load(Ordering::Relaxed)),
+            uploaded_bytes: self
+                .previous
+                .uploaded_bytes
+                .saturating_add(self.counters.uploaded_bytes.load(Ordering::Relaxed)),
+        }
+    }
+
     pub fn new() -> Self {
         SessionStats {
+            previous: Default::default(),
             counters: Default::default(),
             peers: Default::default(),
             down_speed_estimator: SpeedEstimator::new(5),
@@ -69,6 +85,11 @@ impl Session {
                 }
             },
         )
+    }
+
+    /// Session-wide payload traffic, including torrents removed from the queue.
+    pub fn transfer_totals(&self) -> crate::TransferTotals {
+        self.stats.transfer_totals()
     }
 
     pub fn stats_snapshot(&self) -> SessionStatsSnapshot {

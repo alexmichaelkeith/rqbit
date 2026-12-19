@@ -98,11 +98,14 @@ impl SerializedTorrent {
 // TODO: make this info_hash first, ID-second.
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
+    async fn session_totals(&self) -> anyhow::Result<crate::TransferTotals>;
+
     /// Update counters only. Shutdown pauses sockets without changing the
     /// desired startup state and must not resurrect a removed torrent.
     async fn checkpoint(
         &self,
         snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
+        session: crate::TransferTotals,
     ) -> anyhow::Result<()>;
     async fn save_clean(&self, _torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
         Ok(())

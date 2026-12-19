@@ -876,6 +876,11 @@ impl Session {
                 .await
                 .context("error initializing session persistence store")?;
 
+            let previous = match &persistence {
+                Some(store) => store.session_totals().await.context("could not load session counters")?,
+                None => Default::default(),
+            };
+
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             if bind_device.is_some() && proxy_url.is_some() {
                 bail!("SOCKS proxy cannot be combined with a bound network device");
@@ -1019,7 +1024,7 @@ impl Session {
                 resolver,
                 connector: stream_connector,
                 root_span: opts.root_span,
-                stats: Arc::new(SessionStats::new()),
+                stats: Arc::new(SessionStats { previous, ..Default::default() }),
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
@@ -1329,7 +1334,7 @@ impl Session {
                 })
                 .collect_vec()
         });
-        if let Err(error) = store.checkpoint(&snapshots).await {
+        if let Err(error) = store.checkpoint(&snapshots, self.transfer_totals()).await {
             warn!(%error, "could not persist torrent transfer counters");
         }
     }
@@ -1865,6 +1870,9 @@ impl Session {
             });
 
         if let Some(p) = self.persistence.as_ref() {
+            if let Err(error) = p.checkpoint(&[], self.transfer_totals()).await {
+                warn!(%error,"could not checkpoint session traffic before removal");
+            }
             if let Err(e) = p.delete(id).await {
                 error!(
                     ?id,
