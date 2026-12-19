@@ -291,3 +291,38 @@ async fn seed_limits_ratio_never_pauses_a_downloader_and_wakes_on_live_changes()
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preallocate_does_not_truncate_an_unexpected_longer_file() -> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data");
+    std::fs::write(&path, b"untouched")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let torrent = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture("data")),
+            Some(AddTorrentOptions {
+                preallocate: true,
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("torrent")?;
+    let error = timeout(Duration::from_secs(4), torrent.wait_until_initialized())
+        .await?
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("reserve space"));
+    assert_eq!(std::fs::read(&path)?, b"untouched");
+    session.stop().await;
+    Ok(())
+}

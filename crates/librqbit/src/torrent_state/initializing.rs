@@ -299,6 +299,12 @@ impl TorrentStateInitializing {
                         if fi.attrs.padding {
                             continue;
                         }
+                        if self.shared.options.preallocate {
+                            self.files.preallocate_file(idx, fi.len).with_context(|| {
+                                format!("could not reserve space for file {idx}")
+                            })?;
+                            continue;
+                        }
                         if let Err(err) = self.files.ensure_file_length(idx, fi.len) {
                             warn!(
                                 id=?self.shared.id, info_hash = ?self.shared.info_hash,

@@ -94,6 +94,7 @@ impl HttpApiClient {
             let opts = opts.unwrap_or_default();
             let params = TorrentAddQueryParams {
                 overwrite: Some(opts.overwrite),
+                preallocate: Some(opts.preallocate),
                 only_files_regex: opts.only_files_regex,
                 only_files: None,
                 output_folder: opts.output_folder,

@@ -385,6 +385,9 @@ pub struct AddTorrentOptions {
     /// be enabled in order to resume/seed the torrent.
     #[serde(default)]
     pub overwrite: bool,
+    /// Reserve disk space for selected file extensions before starting.
+    #[serde(default)]
+    pub preallocate: bool,
     /// Initial priorities, one per entry in metadata.file_infos (including padding).
     #[serde(default)]
     pub file_priorities: Option<Vec<crate::FilePriority>>,
@@ -1709,6 +1712,7 @@ impl Session {
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
+                    preallocate: opts.preallocate,
                     output_folder,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     #[cfg(feature = "disable-upload")]

@@ -1,5 +1,6 @@
 mod fs;
 mod opened_file;
+mod preallocate;
 mod sparse;
 
 pub use fs::{FilesystemStorage, FilesystemStorageFactory};

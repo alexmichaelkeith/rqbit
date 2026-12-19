@@ -91,6 +91,15 @@ impl TorrentStorage for FilesystemStorage {
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
     }
 
+    fn preallocate_file(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        let file = self
+            .opened_files
+            .get(file_id)
+            .context("no such file")?
+            .lock_read()?;
+        super::preallocate::reserve(&file, length).context("could not allocate disk space")
+    }
+
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
         let f = &self.opened_files.get(file_id).context("no such file")?;
         #[cfg(windows)]

@@ -100,6 +100,10 @@ impl<U: TorrentStorage> TorrentStorage for TimingStorage<U> {
         self.underlying.ensure_file_length(file_id, length)
     }
 
+    fn preallocate_file(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        self.underlying.preallocate_file(file_id, length)
+    }
+
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         Ok(Box::new(TimingStorage {
             underlying: self.underlying.take()?,

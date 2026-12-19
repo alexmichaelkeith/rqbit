@@ -171,6 +171,12 @@ pub trait TorrentStorage: Send + Sync {
     /// E.g. for filesystem backend ensure that the file has a certain length, and grow/shrink as needed.
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()>;
 
+    /// Reserve physical space for new file data on an explicit request.
+    /// Return an error when this storage cannot provide that guarantee.
+    fn preallocate_file(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
+        anyhow::bail!("storage does not support preallocation")
+    }
+
     /// Replace the current storage with a dummy, and return a new one that should be used instead.
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
@@ -215,6 +221,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
         (**self).ensure_file_length(file_id, length)
+    }
+
+    fn preallocate_file(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        (**self).preallocate_file(file_id, length)
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {

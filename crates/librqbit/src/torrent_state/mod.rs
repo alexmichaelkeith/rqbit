@@ -154,6 +154,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
+    pub preallocate: bool,
     pub output_folder: PathBuf,
     pub initial_peers: Vec<SocketAddr>,
     #[cfg(feature = "disable-upload")]
