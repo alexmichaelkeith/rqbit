@@ -85,16 +85,18 @@ impl ListenerOptions {
         utp_opts.parent_span = parent_span;
         utp_opts.dont_wait_for_lastack = true;
 
-        let mut listen_addr = if self.ipv4_only {
-            if self.listen_addr.is_ipv6() && self.listen_addr.ip().is_unspecified() {
-                // Force to IPv4 unspecified if IPv6 unspecified was requested but we are v4 only
-                SocketAddr::from(([0, 0, 0, 0], self.listen_addr.port()))
-            } else {
-                self.listen_addr
+        let mut listen_addr = self.listen_addr;
+        if self.ipv4_only {
+            listen_addr = SocketAddr::new(listen_addr.ip().to_canonical(), listen_addr.port());
+            if listen_addr.ip().is_unspecified() {
+                listen_addr = SocketAddr::from(([0, 0, 0, 0], listen_addr.port()));
             }
-        } else {
-            self.listen_addr
-        };
+            // An explicit IPv6 interface must never turn into a wildcard bind.
+            anyhow::ensure!(
+                listen_addr.is_ipv4(),
+                "IPv6 listen address with IPv4-only mode"
+            );
+        }
 
         let tcp_socket = if self.mode.tcp_enabled() {
             let listener = TcpListener::bind_tcp(

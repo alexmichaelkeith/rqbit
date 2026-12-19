@@ -833,7 +833,8 @@ impl Session {
             };
             let resolver = opts.host_resolver.take();
 
-            let listen_result = if let Some(listen_opts) = opts.listen.take() {
+            let listen_result = if let Some(mut listen_opts) = opts.listen.take() {
+                listen_opts.ipv4_only |= opts.ipv4_only;
                 Some(
                     listen_opts
                         .start(

@@ -256,10 +256,26 @@ struct ConnectionIdMeta {
     created: Instant,
 }
 
+fn canonical_endpoint(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| (ip, v6.port()).into())
+            .unwrap_or(addr),
+        _ => addr,
+    }
+}
+
+struct PendingRequest {
+    tracker: SocketAddr,
+    tx: Option<tokio::sync::oneshot::Sender<Response>>,
+}
+
 #[derive(Default)]
 struct ClientLocked {
     connections: HashMap<SocketAddr, ConnectionIdMeta>,
-    transactions: HashMap<TransactionId, tokio::sync::oneshot::Sender<Response>>,
+    transactions: HashMap<TransactionId, PendingRequest>,
 }
 
 struct ClientShared {
@@ -325,6 +341,7 @@ impl UdpTrackerClient {
                 }
             };
 
+            let addr = canonical_endpoint(addr);
             let (tid, response) = match Response::parse(&buf[..len], addr.is_ipv6()) {
                 Ok(r) => r,
                 Err(e) => {
@@ -335,7 +352,16 @@ impl UdpTrackerClient {
 
             trace!(?tid, ?response, ?addr, "received");
 
-            let t = self.state.locked.write().transactions.remove(&tid);
+            // Only accept replies from the tracker we contacted. Leave the
+            // reservation in place until its guard drops, even after delivery.
+            let t = self
+                .state
+                .locked
+                .write()
+                .transactions
+                .get_mut(&tid)
+                .filter(|pending| pending.tracker == addr)
+                .and_then(|pending| pending.tx.take());
             match t {
                 Some(tx) => match tx.send(response) {
                     Ok(_) => {}
@@ -375,7 +401,7 @@ impl UdpTrackerClient {
 
     async fn request(&self, addr: SocketAddr, request: Request) -> anyhow::Result<Response> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let tid_g = self.reserve_transaction_id(tx)?;
+        let tid_g = self.reserve_transaction_id(canonical_endpoint(addr), tx)?;
 
         let mut write_buf = [0u8; 1024];
         let len = request.serialize(tid_g.tid, &mut write_buf)?;
@@ -403,6 +429,7 @@ impl UdpTrackerClient {
 
     fn reserve_transaction_id(
         &self,
+        tracker: SocketAddr,
         tx: tokio::sync::oneshot::Sender<Response>,
     ) -> anyhow::Result<TransactionIdGuard<'_>> {
         let mut g = self.state.locked.write();
@@ -411,7 +438,10 @@ impl UdpTrackerClient {
             match g.transactions.entry(t) {
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(vac) => {
-                    vac.insert(tx);
+                    vac.insert(PendingRequest {
+                        tracker,
+                        tx: Some(tx),
+                    });
                     return Ok(TransactionIdGuard {
                         tid: t,
                         state: &self.state,
@@ -458,6 +488,67 @@ mod tests {
     use crate::tracker_comms_udp::{
         AnnounceFields, EVENT_NONE, Request, Response, new_transaction_id,
     };
+
+    #[tokio::test]
+    async fn reject_wrong_source_and_accept_compact_udp_peers_for_both_families()
+    -> anyhow::Result<()> {
+        use std::{
+            net::{IpAddr, Ipv4Addr, Ipv6Addr},
+            time::Duration,
+        };
+        use tokio::net::UdpSocket;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let client = super::UdpTrackerClient::new(cancel.clone(), None).await?;
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let tracker = UdpSocket::bind((ip, 0)).await?;
+            let addr = tracker.local_addr()?;
+            let unrelated = UdpSocket::bind((ip, 0)).await?;
+            let fake = async {
+                let mut buf = [0; 1024];
+                let (_, from) = tracker.recv_from(&mut buf).await?;
+                let mut reply = buf[8..16].to_vec();
+                reply.extend_from_slice(&34u64.to_be_bytes());
+                unrelated.send_to(&reply, from).await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                reply[8..].copy_from_slice(&56u64.to_be_bytes());
+                tracker.send_to(&reply, from).await?;
+                let (_, from) = tracker.recv_from(&mut buf).await?;
+                assert_eq!(buf[..8], 56u64.to_be_bytes());
+                let mut reply = buf[8..16].to_vec();
+                reply.extend_from_slice(&[0; 12]);
+                match ip {
+                    IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+                    IpAddr::V6(ip) => reply.extend_from_slice(&ip.octets()),
+                }
+                reply.extend_from_slice(&6000u16.to_be_bytes());
+                tracker.send_to(&reply, from).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let announce = client.announce(
+                addr,
+                AnnounceFields {
+                    info_hash: Id20::new([1; 20]),
+                    peer_id: Id20::new([2; 20]),
+                    downloaded: 0,
+                    left: 3,
+                    uploaded: 0,
+                    event: super::EVENT_STARTED,
+                    key: 0,
+                    port: 6001,
+                },
+            );
+            let ((), response) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(fake, announce)
+            })
+            .await??;
+            assert_eq!(response.addrs, [(ip, 6000).into()]);
+        }
+        cancel.cancel();
+        Ok(())
+    }
 
     #[test]
     fn test_parse_announce() {

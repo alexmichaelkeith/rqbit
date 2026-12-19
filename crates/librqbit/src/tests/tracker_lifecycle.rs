@@ -1,4 +1,7 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use anyhow::{Context, ensure};
 use tokio::{
@@ -56,8 +59,17 @@ async fn tracker(
         reader.read_line(&mut line).await?;
         let target = line.split_whitespace().nth(1).context("request")?;
         let url = Url::parse(&format!("http://localhost{target}"))?;
-        let mut body = b"d8:completei4e10:incompletei2e8:intervali3600e5:peers6:".to_vec();
-        body.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        let mut body = b"d8:completei4e10:incompletei2e8:intervali3600e".to_vec();
+        match listener.local_addr()?.ip() {
+            IpAddr::V4(ip) => {
+                body.extend_from_slice(b"5:peers6:");
+                body.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                body.extend_from_slice(b"6:peers618:");
+                body.extend_from_slice(&ip.octets());
+            }
+        }
         body.extend_from_slice(&seed_port.to_be_bytes());
         body.extend_from_slice(b"15:warning message4:slowe");
         if url.path() != "/backup" {
@@ -113,8 +125,18 @@ async fn expect(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
 -> anyhow::Result<()> {
+    check_private_tracker(Ipv4Addr::LOCALHOST.into()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_loopback_private_tracker_supplies_compact_peers6_and_receives_events()
+-> anyhow::Result<()> {
+    check_private_tracker(Ipv6Addr::LOCALHOST.into()).await
+}
+
+async fn check_private_tracker(ip: IpAddr) -> anyhow::Result<()> {
     super::test_util::setup_test_logging();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = TcpListener::bind((ip, 0)).await?;
     let base = format!("http://{}", listener.local_addr()?);
     let torrent = metainfo(&base);
     let source = tempfile::tempdir()?;
@@ -123,7 +145,7 @@ async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
         source.path().into(),
         SessionOptions {
             listen: Some(ListenerOptions {
-                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                listen_addr: (ip, 0).into(),
                 ..Default::default()
             }),
             disable_trackers: true,
@@ -447,6 +469,35 @@ async fn mse_preferred_reconnects_to_plain_peer_while_required_never_writes_plai
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp_and_utp()
 -> anyhow::Result<()> {
+    check_transport_pair(Ipv4Addr::LOCALHOST.into()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipv6_loopback_encrypted_tcp_and_utp_share_a_port() -> anyhow::Result<()> {
+    check_transport_pair(Ipv6Addr::LOCALHOST.into()).await
+}
+
+#[tokio::test]
+async fn ipv4_only_session_rejects_an_explicit_ipv6_listener() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let result = Session::new_with_opts(
+        folder.path().into(),
+        SessionOptions {
+            ipv4_only: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv6Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await;
+    let error = result.err().context("IPv6 listener was allowed")?;
+    assert!(format!("{error:#}").contains("IPv4-only"));
+    Ok(())
+}
+
+async fn check_transport_pair(ip: IpAddr) -> anyhow::Result<()> {
     use crate::{
         ConnectionOptions, EncryptionPolicy,
         limits::{LimitsConfig, TorrentLimits},
@@ -457,8 +508,10 @@ async fn torrent_limits_survive_pause_and_default_listener_accepts_encrypted_tcp
         .context("no default listener")?;
     assert!(opts.mode.tcp_enabled() && opts.mode.utp_enabled());
     assert!(!opts.enable_upnp_port_forwarding);
+    assert!(!opts.ipv4_only);
+    assert_eq!(opts.listen_addr.ip(), Ipv6Addr::UNSPECIFIED);
     let loopback = ListenerOptions {
-        listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+        listen_addr: (ip, 0).into(),
         ..opts
     };
     let mut torrent = metainfo("http://127.0.0.1:1");
