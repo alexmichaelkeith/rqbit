@@ -616,3 +616,65 @@ async fn torrent_limits_restore_overrides_follow_defaults_and_ignore_deleted_upd
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_readers_share_one_disk_slot_without_blocking_reads_or_another_torrent()
+-> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("read"), b"abc")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            runtime_worker_threads: Some(1),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let seed = add(&session, "read").await?;
+    let exercise = async {
+        let blocked = add(&session, "miss").await?;
+        let mut idle = blocked.clone().stream(0).await?;
+        let mut byte = [0; 1];
+        assert!(
+            timeout(Duration::from_millis(75), idle.read_exact(&mut byte))
+                .await
+                .is_err()
+        );
+        let mut readers = Vec::new();
+        for _ in 0..12 {
+            readers.push(seed.clone().stream(0).await?);
+        }
+        let other = add(&session, "more").await?;
+        assert!(!other.stats().finished);
+        let semaphore = seed.shared.spawner.semaphore();
+        let held = semaphore.clone().acquire_owned().await?;
+        assert!(
+            timeout(Duration::from_millis(75), readers[0].read_exact(&mut byte))
+                .await
+                .is_err()
+        );
+        readers[0].seek(std::io::SeekFrom::Start(1)).await?;
+        drop(held);
+        for (index, reader) in readers.iter_mut().enumerate() {
+            let mut bytes = vec![];
+            reader.read_to_end(&mut bytes).await?;
+            assert_eq!(
+                bytes,
+                if index == 0 {
+                    b"bc".as_slice()
+                } else {
+                    b"abc".as_slice()
+                }
+            );
+        }
+        assert_eq!(semaphore.available_permits(), 1);
+        drop((readers, idle));
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), exercise).await??;
+    session.stop().await;
+    Ok(())
+}

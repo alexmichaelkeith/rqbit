@@ -2043,3 +2043,111 @@ async fn socks_proxy_routes_tracker_and_peer_tcp_without_direct_udp_fallback() -
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_requester_wakes_on_partial_seed_demand_file_selection_and_late_have()
+-> anyhow::Result<()> {
+    use peer_binary_protocol::Handshake;
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    super::test_util::setup_test_logging();
+    let (info, _) = v2_pair_info();
+    let torrent = [
+        b"d4:info".as_slice(),
+        info.as_slice(),
+        b"12:piece layersdee",
+    ]
+    .concat();
+    for mode in ["priority", "selection", "have"] {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("pair"))?;
+        std::fs::write(dir.path().join("pair/a"), b"abc")?;
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                disable_trackers: true,
+                listen: Some(ListenerOptions {
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    mode: crate::ListenerMode::TcpOnly,
+                    ..Default::default()
+                }),
+                ..isolated()
+            },
+        )
+        .await?;
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    only_files: (mode != "have").then_some(vec![0]),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("handle")?;
+        handle.wait_until_initialized().await?;
+        assert_eq!(handle.stats().finished, mode != "have");
+        let mut peer = TcpStream::connect(session.listen_addr().unwrap()).await?;
+        let mut buf = [0; 68];
+        let n = Handshake::new(handle.info_hash(), librqbit_core::Id20::new([6; 20]))
+            .serialize_unchecked_len(&mut buf);
+        assert_eq!(n, buf.len());
+        buf[20..28].fill(0);
+        peer.write_all(&buf).await?;
+        timeout(Duration::from_secs(3), peer.read_exact(&mut buf)).await??;
+        let mut bitfield = [0; 6];
+        timeout(Duration::from_secs(3), peer.read_exact(&mut bitfield)).await??;
+        assert_eq!(bitfield, [0, 0, 0, 2, 5, 128]);
+        bitfield[5] = if mode == "have" { 0 } else { 64 };
+        peer.write_all(&bitfield).await?;
+        let mut interested = [0; 5];
+        if mode == "have" {
+            timeout(Duration::from_secs(2), peer.read_exact(&mut interested)).await??;
+            assert_eq!(interested, [0, 0, 0, 1, 2]);
+            peer.write_all(&[0, 0, 0, 1, 1]).await?;
+        }
+        // Make sure the requester is already idle before the state change.
+        assert!(
+            timeout(Duration::from_millis(150), peer.read_u8())
+                .await
+                .is_err()
+        );
+        match mode {
+            "priority" => {
+                let index = handle
+                    .with_metadata(|m| m.lengths().validate_piece_index(1))?
+                    .unwrap();
+                handle.set_piece_request_queue(Some(vec![index]))?;
+            }
+            "selection" => session.update_only_files(&handle, &[0, 2].into()).await?,
+            _ => peer.write_all(&[0, 0, 0, 5, 4, 0, 0, 0, 1]).await?,
+        }
+        if mode != "have" {
+            timeout(Duration::from_secs(2), peer.read_exact(&mut interested))
+                .await
+                .with_context(|| format!("delayed interest for {mode}"))??;
+            assert_eq!(interested, [0, 0, 0, 1, 2]);
+            peer.write_all(&[0, 0, 0, 1, 1]).await?;
+        }
+        let mut request = [0; 17];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut request))
+            .await
+            .with_context(|| format!("delayed request for {mode}"))??;
+        assert_eq!(
+            request,
+            [0, 0, 0, 13, 6, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2]
+        );
+        peer.write_all(&[0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, b'd', b'e'])
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            while handle.transfer_totals().downloaded_bytes != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        session.stop().await;
+        assert_eq!(std::fs::read(dir.path().join("pair/b"))?, b"de");
+    }
+    Ok(())
+}

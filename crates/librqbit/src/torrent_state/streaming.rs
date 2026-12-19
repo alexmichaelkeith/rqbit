@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use librqbit_core::lengths::{CurrentPiece, Lengths, ValidPieceIndex};
 use tokio::{
     io::{AsyncRead, AsyncSeek},
-    sync::{Notify, OwnedSemaphorePermit},
+    sync::{Notify, TryAcquireError},
 };
 use tracing::{debug, trace};
 
@@ -202,7 +202,9 @@ pub struct FileStream {
     file_len: u64,
     file_torrent_abs_offset: u64,
 
-    _blocking_permit: OwnedSemaphorePermit,
+    // On contention the task owns the permit only until its bounded read
+    // completes, even if a caller cancels read() and keeps the stream open.
+    pending_read: Option<tokio::task::JoinHandle<anyhow::Result<Vec<u8>>>>,
 }
 
 macro_rules! map_io_err {
@@ -231,6 +233,9 @@ impl AsyncRead for FileStream {
         tbuf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         // if the file is over, return 0
+        if tbuf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if self.position == self.file_len {
             debug!(
                 stream_id = self.stream_id,
@@ -258,38 +263,58 @@ impl AsyncRead for FileStream {
             have
         }));
         if !have {
+            self.cancel_pending_read();
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;
         }
 
-        // actually stream the piece
-        let buf = tbuf.initialize_unfilled();
-        let file_remaining = self.file_len - self.position;
-        let bytes_to_read: usize = poll_try_io!(
-            (buf.len() as u64)
-                .min(current.piece_remaining as u64)
-                .min(file_remaining)
-                .try_into()
-        );
-
-        let buf = &mut buf[..bytes_to_read];
-
+        let mut bytes_to_read = tbuf
+            .remaining()
+            .min(current.piece_remaining as usize)
+            .min(usize::try_from(self.file_len - self.position).unwrap_or(usize::MAX));
         let start = Instant::now();
-        poll_try_io!(poll_try_io!(self.torrent.shared.spawner.block_in_place(
-            || {
-                self.torrent.with_storage_and_file(
-                    self.file_id,
-                    |files, _fi| {
-                        files.pread_exact(self.file_id, self.position, buf)?;
-                        Ok::<_, anyhow::Error>(())
-                    },
-                    &self.metadata,
-                )
+        if self.pending_read.is_none() {
+            let semaphore = self.torrent.shared.spawner.semaphore();
+            match semaphore.clone().try_acquire_owned() {
+                // Normal path: read directly into the caller's buffer.
+                Ok(_permit) => {
+                    let buf = tbuf.initialize_unfilled_to(bytes_to_read);
+                    poll_try_io!(self.torrent.read_stream_bytes(
+                        self.file_id,
+                        self.position,
+                        buf,
+                        &self.metadata
+                    ));
+                }
+                Err(TryAcquireError::NoPermits) => {
+                    let torrent = self.torrent.clone();
+                    let file_id = self.file_id;
+                    let metadata = self.metadata.clone();
+                    let position = self.position;
+                    self.pending_read = Some(tokio::spawn(async move {
+                        let _permit = semaphore.acquire_owned().await?;
+                        let mut buf = vec![0; bytes_to_read.min(64 * 1024)];
+                        torrent.read_stream_bytes(file_id, position, &mut buf, &metadata)?;
+                        Ok(buf)
+                    }));
+                }
+                Err(TryAcquireError::Closed) => {
+                    return Poll::Ready(Err(std::io::Error::other("disk worker queue closed")));
+                }
             }
-        )));
+        }
+        if let Some(task) = self.pending_read.as_mut() {
+            let result = std::task::ready!(std::pin::Pin::new(task).poll(cx));
+            self.pending_read = None;
+            let data = poll_try_io!(poll_try_io!(result));
+            // A cancelled call may be retried with a smaller destination.
+            bytes_to_read = bytes_to_read.min(data.len());
+            tbuf.initialize_unfilled_to(bytes_to_read)
+                .copy_from_slice(&data[..bytes_to_read]);
+        }
 
         trace!(
-            buflen = buf.len(),
+            buflen = bytes_to_read,
             stream_id = self.stream_id,
             file_id = self.file_id,
             read_time = ?start.elapsed(),
@@ -311,8 +336,10 @@ impl AsyncSeek for FileStream {
         let end_i64 = map_io_err!(TryInto::<i64>::try_into(self.file_len))?;
         let new_pos: i64 = match position {
             SeekFrom::Start(s) => map_io_err!(s.try_into())?,
-            SeekFrom::End(e) => map_io_err!(TryInto::<i64>::try_into(self.file_len))? + e,
-            SeekFrom::Current(o) => map_io_err!(TryInto::<i64>::try_into(self.position))? + o,
+            SeekFrom::End(e) => end_i64.checked_add(e).unwrap_or(-1),
+            SeekFrom::Current(o) => map_io_err!(TryInto::<i64>::try_into(self.position))?
+                .checked_add(o)
+                .unwrap_or(-1),
         };
 
         if new_pos < 0 || new_pos > end_i64 {
@@ -322,6 +349,7 @@ impl AsyncSeek for FileStream {
             ));
         }
 
+        self.cancel_pending_read();
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
@@ -337,12 +365,30 @@ impl AsyncSeek for FileStream {
 
 impl Drop for FileStream {
     fn drop(&mut self) {
+        self.cancel_pending_read();
         self.streams.drop_stream(self.stream_id);
         self.torrent.shared.refresh_activity();
     }
 }
 
 impl ManagedTorrent {
+    fn read_stream_bytes(
+        &self,
+        file_id: usize,
+        position: u64,
+        buf: &mut [u8],
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        self.shared.spawner.block_in_place(|| {
+            self.with_storage_and_file(
+                file_id,
+                |files, _| files.pread_exact(file_id, position, buf),
+                metadata,
+            )??;
+            Ok(())
+        })
+    }
+
     fn with_storage_and_file<F, R>(
         &self,
         file_id: usize,
@@ -512,7 +558,6 @@ impl ManagedTorrent {
             &metadata,
         )?;
         let streams = self.streams()?;
-        let blocking_permit = self.shared().spawner.semaphore().acquire_owned().await?;
         let s = FileStream {
             stream_id: streams.next_id(),
             streams: streams.clone(),
@@ -521,11 +566,10 @@ impl ManagedTorrent {
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
-            _blocking_permit: blocking_permit,
+            pending_read: None,
             torrent: self,
             metadata,
         };
-        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         streams.streams.insert(
             s.stream_id,
             StreamState {
@@ -537,6 +581,7 @@ impl ManagedTorrent {
             },
         );
 
+        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         streams.new_pieces_notify.notify_waiters();
         s.torrent.shared.refresh_activity();
         debug!(stream_id = s.stream_id, file_id, "started stream");
@@ -546,6 +591,12 @@ impl ManagedTorrent {
 }
 
 impl FileStream {
+    fn cancel_pending_read(&mut self) {
+        if let Some(task) = self.pending_read.take() {
+            task.abort();
+        }
+    }
+
     pub fn position(&self) -> u64 {
         self.position
     }

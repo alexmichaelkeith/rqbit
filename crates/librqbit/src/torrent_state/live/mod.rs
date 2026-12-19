@@ -947,6 +947,7 @@ impl TorrentStateLive {
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
         self.selection_finished(hns.finished());
+        self.streams.new_pieces_notify.notify_waiters();
         if hns.finished() {
             if hns.selected_bytes > 0 {
                 self.shared.schedule_move();
@@ -1907,6 +1908,12 @@ impl PeerHandler {
         };
 
         loop {
+            // Subscribe before checking completion and availability. A partial
+            // seed can regain demand through the ordered queue, a reader, or
+            // a selection change while its existing socket is still useful.
+            let new_piece_notify = self.state.streams.new_pieces_notify.notified();
+            let peer_changed = self.on_bitfield_notify.notified();
+
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
@@ -1928,31 +1935,31 @@ impl PeerHandler {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 } else {
-                    // TODO: wait for a notification of interest, e.g. update of selected files or new streams or change
-                    // in peer interest.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = new_piece_notify => {},
+                        _ = peer_changed => {},
+                    }
                     continue;
                 }
             }
 
             update_interest(self, true)?;
-            aframe!(self.wait_for_request_slot()).await;
-
-            // Capture the wakeup before trying to reserve work.
-            let new_piece_notify = self.state.streams.new_pieces_notify.notified();
+            tokio::pin!(new_piece_notify);
+            tokio::select! {
+                _ = aframe!(self.wait_for_request_slot()) => {},
+                _ = &mut new_piece_notify => continue,
+            }
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
+                    // The timer only retries slow outstanding reservations.
+                    // Ordinary HAVE updates wake just this peer, without
+                    // waking every connection in the torrent.
+                    tokio::select! {
+                        _ = &mut new_piece_notify => {},
+                        _ = peer_changed => {},
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {},
                     }
                     continue;
                 }
@@ -2062,6 +2069,8 @@ impl PeerHandler {
             self.state.choker_wakeup.notify_one();
         } else {
             choker.remove(self.addr, now);
+            // A parked seed can now retire an uninterested full peer.
+            self.on_bitfield_notify.notify_waiters();
         }
     }
 
