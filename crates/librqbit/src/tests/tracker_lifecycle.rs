@@ -339,3 +339,67 @@ async fn choker_wire_denies_uninterested_and_fifth_peer_until_slot_opens() -> an
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mse_preferred_reconnects_to_plain_peer_while_required_never_writes_plaintext()
+-> anyhow::Result<()> {
+    use crate::EncryptionPolicy;
+    use tokio::io::AsyncReadExt;
+    super::test_util::setup_test_logging();
+    let prefix = b"\x13BitTorrent protocol";
+    let mut torrent = metainfo("http://127.0.0.1:1");
+    let key = b"7:privatei1e";
+    let offset = torrent.windows(key.len()).position(|s| s == key).unwrap();
+    torrent.drain(offset..offset + key.len());
+    for policy in [
+        EncryptionPolicy::Off,
+        EncryptionPolicy::Preferred,
+        EncryptionPolicy::Required,
+    ] {
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let dst = tempfile::tempdir()?;
+        let session = Session::new_with_opts(
+            dst.path().into(),
+            SessionOptions {
+                disable_trackers: true,
+                encryption: policy,
+                ..isolated()
+            },
+        )
+        .await?;
+        let _h = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.clone()),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![peer.local_addr()?]),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("client")?;
+        let receive = || async {
+            let (mut stream, _) = peer.accept().await?;
+            let mut header = [0u8; 20];
+            stream.read_exact(&mut header).await?;
+            Ok::<_, std::io::Error>(header)
+        };
+        let first = timeout(Duration::from_secs(6), receive()).await??;
+        match policy {
+            EncryptionPolicy::Off => assert_eq!(&first, prefix),
+            EncryptionPolicy::Preferred => {
+                assert_ne!(&first, prefix);
+                let next = timeout(Duration::from_secs(6), receive()).await??;
+                assert_eq!(&next, prefix);
+            }
+            EncryptionPolicy::Required => {
+                assert_ne!(&first, prefix);
+                if let Ok(next) = timeout(Duration::from_millis(300), receive()).await {
+                    assert_ne!(&next?, prefix);
+                }
+            }
+        }
+        session.stop().await;
+    }
+    Ok(())
+}

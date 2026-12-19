@@ -29,6 +29,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, debug_span, error, info, trace_span, warn};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum PeerEncryption {
+    Off,
+    Preferred,
+    Required,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum LogLevel {
     Trace,
     Debug,
@@ -167,6 +174,10 @@ struct Opts {
     /// (--disable-tcp-listen to disable).
     #[arg(long = "disable-tcp-connect", env = "RQBIT_TCP_CONNECT_DISABLE")]
     disable_tcp_connect: bool,
+
+    /// Peer wire encryption. Preferred retries with plaintext.
+    #[arg(long, value_enum, default_value = "preferred")]
+    encryption: PeerEncryption,
 
     /// Enable to listen and connect over uTP
     #[arg(
@@ -642,6 +653,11 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
     };
 
     let mut sopts = SessionOptions {
+        encryption: match opts.encryption {
+            PeerEncryption::Off => librqbit::EncryptionPolicy::Off,
+            PeerEncryption::Preferred => librqbit::EncryptionPolicy::Preferred,
+            PeerEncryption::Required => librqbit::EncryptionPolicy::Required,
+        },
         dht,
         // This will be overridden by "server start" below if needed.
         persistence: None,

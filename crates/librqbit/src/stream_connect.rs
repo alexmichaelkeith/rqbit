@@ -60,6 +60,7 @@ pub(crate) struct SocksProxyConfig {
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct StreamConnectorArgs {
+    pub encryption: crate::EncryptionPolicy,
     pub enable_tcp: bool,
     pub socks_proxy_config: Option<SocksProxyConfig>,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
@@ -129,6 +130,7 @@ gen_stats!(ConnectStatsAtomic ConnectStatsSnapshot, [], [
 
 #[derive(Debug)]
 pub(crate) struct StreamConnector {
+    pub encryption: crate::EncryptionPolicy,
     proxy_config: Option<SocksProxyConfig>,
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
@@ -154,6 +156,7 @@ impl StreamConnector {
         }
 
         Ok(Self {
+            encryption: config.encryption,
             proxy_config: config.socks_proxy_config,
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,

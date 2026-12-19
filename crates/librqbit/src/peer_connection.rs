@@ -227,27 +227,58 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            self.connector.connect(self.addr),
-        )
-        .await?;
+        let connect = || {
+            with_timeout(
+                "connecting",
+                connect_timeout,
+                self.connector.connect(self.addr),
+            )
+        };
+        let (kind, read, write) = connect().await?;
+        let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
+        let handshake = Handshake::new(self.info_hash, self.peer_id);
+        let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
+        let policy = self.connector.encryption;
+        let (ckind, mut read, mut write, send_handshake) = if policy == crate::EncryptionPolicy::Off
+        {
+            (kind, read, write, true)
+        } else {
+            let attempt = with_timeout(
+                "peer encryption",
+                rwtimeout.min(Duration::from_secs(4)),
+                crate::mse::initiate(
+                    read,
+                    write,
+                    self.info_hash,
+                    &write_buf[..hsz],
+                    &self.spawner,
+                )
+                .map_err(Error::Encryption),
+            )
+            .await;
+            match attempt {
+                Ok((read, write)) => (kind, read, write, false),
+                Err(error) if policy == crate::EncryptionPolicy::Preferred => {
+                    debug!(%error, "retrying plain peer handshake on a fresh connection");
+                    let (kind, read, write) = connect().await?;
+                    (kind, read, write, true)
+                }
+                Err(error) => return Err(error),
+            }
+        };
 
         async move {
             self.handler.on_connected(now.elapsed());
-
-            let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let handshake = Handshake::new(self.info_hash, self.peer_id);
-            let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write
-                    .write_all(&write_buf[..hsz])
-                    .map_err(Error::WriteHandshake),
-            )
-            .await?;
+            if send_handshake {
+                with_timeout(
+                    "writing",
+                    rwtimeout,
+                    write
+                        .write_all(&write_buf[..hsz])
+                        .map_err(Error::WriteHandshake),
+                )
+                .await?;
+            }
 
             let mut read_buf = ReadBuf::new();
             let h = read_buf.read_handshake(&mut read, rwtimeout).await?;

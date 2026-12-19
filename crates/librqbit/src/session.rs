@@ -97,11 +97,23 @@ fn torrent_from_bytes(bytes: Bytes) -> anyhow::Result<ParsedTorrentFile> {
 #[derive(Default)]
 pub struct SessionDatabase {
     torrents: HashMap<TorrentId, ManagedTorrentHandle>,
+    mse_keys: HashMap<[u8; 20], Id20>,
 }
 
 impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
+        self.mse_keys.insert(
+            crate::mse::lookup_key(torrent.info_hash()),
+            torrent.info_hash(),
+        );
         self.torrents.insert(id, torrent);
+    }
+
+    fn remove_torrent(&mut self, id: TorrentId) -> Option<ManagedTorrentHandle> {
+        let handle = self.torrents.remove(&id)?;
+        self.mse_keys
+            .remove(&crate::mse::lookup_key(handle.info_hash()));
+        Some(handle)
     }
 }
 
@@ -479,6 +491,8 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    /// Peer wire protocol policy for inbound and outbound TCP and uTP.
+    pub encryption: crate::EncryptionPolicy,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -550,6 +564,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            encryption: Default::default(),
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             host_resolver: None,
@@ -812,6 +827,7 @@ impl Session {
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
+                    encryption: opts.encryption,
                     enable_tcp: opts.connect.as_ref().map(|c| c.enable_tcp).unwrap_or(true),
                     socks_proxy_config: proxy_config,
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
@@ -1015,7 +1031,7 @@ impl Session {
         self: Arc<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
-        mut reader: BoxAsyncReadVectored,
+        reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
@@ -1039,11 +1055,26 @@ impl Session {
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
 
+        let ((mut reader, writer), negotiated) = tokio::time::timeout(
+            rwtimeout.min(Duration::from_secs(4)),
+            crate::mse::accept(
+                reader,
+                writer,
+                self.connector.encryption,
+                |key| self.db.read().mse_keys.get(&key).copied(),
+                &self.spawner,
+            ),
+        )
+        .await
+        .context("peer encryption handshake timed out")??;
         let mut read_buf = ReadBuf::new();
         let h = read_buf
             .read_handshake(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
+        if negotiated.is_some_and(|hash| hash != h.info_hash) {
+            bail!("encrypted handshake and peer handshake name different torrents");
+        }
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id {
@@ -1529,7 +1560,7 @@ impl Session {
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
-            self.db.write().torrents.remove(&id);
+            self.db.write().remove_torrent(id);
             return Err(e);
         }
 
@@ -1579,8 +1610,7 @@ impl Session {
         let removed = self
             .db
             .write()
-            .torrents
-            .remove(&id)
+            .remove_torrent(id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
         if let Err(e) = removed.pause().await {
