@@ -269,6 +269,11 @@ struct Opts {
     #[arg(long, env = "RQBIT_SOCKS_PROXY_URL")]
     socks_url: Option<String>,
 
+    /// Share this many MiB of recently written payload across torrents. Off by default.
+    #[cfg(feature = "write_cache")]
+    #[arg(long, env = "RQBIT_WRITE_CACHE_MIB", default_value_t = 0)]
+    write_cache_mib: u32,
+
     /// Maximum cached payload files across filesystem torrents. Default is unlimited.
     #[cfg(unix)]
     #[arg(long, env = "RQBIT_MAX_OPEN_FILES")]
@@ -720,7 +725,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         bind_device_name: opts.bind_device_name.take(),
         host_resolver: None,
         default_storage_factory: Some({
-            fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory {
+            fn wrap<S: StorageFactory + Clone>(s: S) -> impl StorageFactory + Clone {
                 #[cfg(feature = "debug_slow_disk")]
                 {
                     use librqbit::storage::middleware::{
@@ -732,7 +737,20 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                 s
             }
 
-            wrap(FilesystemStorageFactory::default()).boxed()
+            let factory = wrap(FilesystemStorageFactory::default());
+            #[cfg(feature = "write_cache")]
+            {
+                if opts.write_cache_mib > 0 {
+                    use librqbit::storage::middleware::write_through_cache::SharedWriteCache;
+                    SharedWriteCache::new(u64::from(opts.write_cache_mib) * 1024 * 1024)
+                        .wrap(factory)
+                        .boxed()
+                } else {
+                    factory.boxed()
+                }
+            }
+            #[cfg(not(feature = "write_cache"))]
+            factory.boxed()
         }),
         concurrent_init_limit: Some(opts.concurrent_init_limit),
         root_span: None,

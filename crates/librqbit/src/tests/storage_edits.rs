@@ -512,3 +512,59 @@ async fn storage_edits_keep_wrapped_cache_on_staging_rename_and_forced_disk_rech
     session.stop().await;
     Ok(())
 }
+
+#[cfg(feature = "storage_middleware")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_edits_share_one_write_budget_across_session_factory_clones() -> anyhow::Result<()>
+{
+    use crate::storage::{
+        StorageFactoryExt, filesystem::FilesystemStorageFactory,
+        middleware::write_through_cache::SharedWriteCache,
+    };
+    let dir = tempfile::tempdir()?;
+    let pool = SharedWriteCache::new(3);
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            default_storage_factory: Some(pool.wrap(FilesystemStorageFactory::default()).boxed()),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let mut handles = Vec::new();
+    for name in ["aaaa", "bbbb"] {
+        let mut meta = super::tracker_lifecycle::metainfo("http://127.0.0.1:1");
+        for _ in 0..2 {
+            let pos = meta.windows(4).position(|buf| buf == b"test").unwrap();
+            meta[pos..pos + 4].copy_from_slice(name.as_bytes());
+        }
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(meta),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("cached torrent")?;
+        timeout(Duration::from_secs(5), handle.wait_until_initialized()).await??;
+        handle.with_state(|state| -> anyhow::Result<()> {
+            let crate::ManagedTorrentState::Paused(p) = state else {
+                anyhow::bail!("expected paused")
+            };
+            p.files.pwrite_all(0, 0, b"abc")
+        })?;
+        assert_eq!(pool.stats().resident_bytes, 3);
+        handles.push(handle);
+    }
+    assert_eq!(pool.stats().evictions, 1);
+    assert_eq!(pool.stats().resident_pieces, 1);
+    session.delete(handles[1].id().into(), false).await?;
+    assert_eq!(pool.stats().resident_bytes, 0);
+    assert_eq!(fs::read(dir.path().join("bbbb"))?, b"abc");
+    session.stop().await;
+    Ok(())
+}

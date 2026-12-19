@@ -1,10 +1,11 @@
 //! Cache only ranges that have reached the underlying storage. A piece
 //! can span files and be evicted between successive block writes.
-use std::num::NonZeroUsize;
+mod pool;
+use pool::Cache;
+pub use pool::{SharedWriteCache, WriteCacheStats};
 
 use anyhow::Context;
 use librqbit_core::lengths::{Lengths, ValidPieceIndex};
-use lru::LruCache;
 use parking_lot::RwLock;
 
 use crate::{
@@ -90,14 +91,50 @@ impl CachedPiece {
     }
 }
 
-type Cache = LruCache<ValidPieceIndex, CachedPiece>;
-
 fn new_cache(budget: u64, lengths: &Lengths) -> Option<Cache> {
-    let piece = u64::from(lengths.default_piece_length()).min(lengths.total_length());
-    let count = budget
-        .checked_div(piece)?
-        .min(u64::from(lengths.total_pieces()));
-    NonZeroUsize::new(count.try_into().ok()?).map(Cache::new)
+    SharedWriteCache::new(budget).open(lengths)
+}
+
+#[derive(Clone)]
+struct SharedFactory<U> {
+    pool: SharedWriteCache,
+    underlying: U,
+}
+
+impl SharedWriteCache {
+    /// Use one payload budget across all storage instances created by this
+    /// factory or its clones. Pass the boxed result as default_storage_factory.
+    pub fn wrap<U: StorageFactory + Clone>(
+        &self,
+        underlying: U,
+    ) -> impl StorageFactory<Storage = WriteThroughCacheStorage<U::Storage>> + Clone + use<U> {
+        SharedFactory {
+            pool: self.clone(),
+            underlying,
+        }
+    }
+}
+
+impl<U: StorageFactory + Clone> StorageFactory for SharedFactory<U> {
+    type Storage = WriteThroughCacheStorage<U::Storage>;
+    fn create(
+        &self,
+        shared: &ManagedTorrentShared,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        Ok(WriteThroughCacheStorage {
+            lru: RwLock::new(self.pool.open(metadata.lengths())),
+            underlying: self.underlying.create(shared, metadata)?,
+            lengths: *metadata.lengths(),
+            file_infos: metadata.file_infos.clone(),
+        })
+    }
+    fn is_type_id(&self, type_id: std::any::TypeId) -> bool {
+        self.underlying.is_type_id(type_id)
+    }
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        self.clone().boxed()
+    }
 }
 
 pub struct WriteThroughCacheStorage<U> {
@@ -121,13 +158,7 @@ impl<U> WriteThroughCacheStorage<U> {
         if let Some(file) = self.file_infos.get(file_id)
             && let Some(cache) = self.lru.write().as_mut()
         {
-            let overlapping = cache
-                .iter()
-                .filter_map(|(&piece, _)| file.piece_range.contains(&piece.get()).then_some(piece))
-                .collect::<Vec<_>>();
-            for piece in overlapping {
-                cache.pop(&piece);
-            }
+            cache.invalidate(&file.piece_range);
         }
     }
 }
@@ -158,14 +189,10 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
                 .context("invalid piece")?;
             let n = buf.len().min(current.piece_remaining as usize);
             let (part, tail) = buf.split_at_mut(n);
-            let hit = self
-                .lru
-                .write()
-                .as_mut()
-                .and_then(|cache| cache.get(&current.id))
-                .and_then(|piece| piece.get(current.piece_offset as usize, n))
-                .map(|bytes| part.copy_from_slice(bytes))
-                .is_some();
+            let hit =
+                self.lru.read().as_ref().is_some_and(|cache| {
+                    cache.read(current.id, current.piece_offset as usize, part)
+                });
             if !hit {
                 // No cache lock during a disk read. Never fill a hole from
                 // a potentially stale read racing a subsequent write.
@@ -193,14 +220,15 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
             };
             if let Err(error) = self.underlying.pwrite_all(file_id, offset, part) {
                 // The underlying writer may have changed a prefix.
-                cache.pop(&current.id);
+                cache.remove(current.id);
                 return Err(error);
             }
-            cache
-                .get_or_insert_mut(current.id, || {
-                    CachedPiece::new(self.lengths.piece_length(current.id) as usize)
-                })
-                .put(current.piece_offset as usize, part);
+            cache.write(
+                current.id,
+                self.lengths.piece_length(current.id) as usize,
+                current.piece_offset as usize,
+                part,
+            );
             offset += n as u64;
             buf = tail;
         }
@@ -240,8 +268,10 @@ impl<U: TorrentStorage> TorrentStorage for WriteThroughCacheStorage<U> {
         // A force recheck must read storage, including previously cached bytes.
         let mut guard = self.lru.write();
         let underlying = self.underlying.reopen_for_recheck(metadata)?;
-        let cold = guard.as_ref().map(|cache| Cache::new(cache.cap()));
-        guard.take();
+        let cold = guard.take();
+        if let Some(cache) = &cold {
+            cache.clear();
+        }
         Ok(Box::new(WriteThroughCacheStorage {
             lru: RwLock::new(cold),
             underlying,
@@ -429,5 +459,70 @@ mod tests {
         paused.pread_exact(0, start - 1, &mut data)?;
         assert_eq!(&data, b".abcdef.");
         Ok(())
+    }
+
+    #[test]
+    fn write_through_cache_shared_budget_isolates_handles_and_evicts_globally() -> anyhow::Result<()>
+    {
+        let pool = SharedWriteCache::new(u64::from(PIECE_LEN) * 2);
+        let make = || -> anyhow::Result<_> {
+            let mut disk = fixture()?;
+            *disk.lru.get_mut() = pool.open(&disk.lengths);
+            Ok(disk)
+        };
+        let a = make()?;
+        let b = make()?;
+        assert_eq!(pool.stats().resident_bytes, 0);
+        a.pwrite_all(0, 0, b"first")?;
+        b.pwrite_all(0, 0, b"other")?;
+        let mut bytes = [0; 5];
+        a.pread_exact(0, 0, &mut bytes)?;
+        assert_eq!(&bytes, b"first");
+        a.pwrite_all(0, u64::from(PIECE_LEN), b"third")?;
+        let stats = pool.stats();
+        assert_eq!(stats.resident_bytes, stats.capacity_bytes);
+        assert_eq!(
+            (stats.resident_pieces, stats.evictions, stats.hits),
+            (2, 1, 1)
+        );
+        b.pread_exact(0, 0, &mut bytes)?;
+        assert_eq!(&bytes, b"other");
+        assert_eq!(b.underlying.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats().misses, 1);
+        let paused = a.take()?;
+        drop(a);
+        assert_eq!(pool.stats().resident_pieces, 2);
+        drop(paused);
+        assert_eq!(pool.stats().resident_bytes, 0);
+        b.pwrite_all(0, 0, b"newer")?;
+        let c = make()?;
+        c.pread_exact(0, 0, &mut bytes)?;
+        assert_eq!(&bytes, b".....");
+        drop(b);
+        assert_eq!(pool.stats().resident_pieces, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn write_through_cache_shared_budget_accounts_short_final_piece_and_multiple_sizes() {
+        let pool = SharedWriteCache::new(65536);
+        let long = Lengths::new(32768 * 2, 32768).unwrap();
+        let short = Lengths::new(16384 + 3, 16384).unwrap();
+        let a = pool.open(&long).unwrap();
+        let b = pool.open(&short).unwrap();
+        let first = long.validate_piece_index(0).unwrap();
+        a.write(first, 32768, 0, b"long");
+        b.write(first, 16384, 0, b"part");
+        b.write(short.last_piece_id(), 3, 0, b"end");
+        assert_eq!(pool.stats().resident_bytes, 32768 + 16384 + 3);
+        a.write(long.last_piece_id(), 32768, 0, b"next");
+        assert_eq!(pool.stats().resident_bytes, 32768 + 16384 + 3);
+        assert_eq!(pool.stats().evictions, 1);
+        assert!(!a.read(first, 0, &mut [0; 4]));
+        let mut bytes = [0; 3];
+        assert!(b.read(short.last_piece_id(), 0, &mut bytes));
+        assert_eq!(&bytes, b"end");
+        b.invalidate(&(0..2));
+        assert_eq!(pool.stats().resident_bytes, 32768);
     }
 }
