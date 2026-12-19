@@ -15,8 +15,11 @@ use std::{
 };
 
 use buffers::ByteBuf;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
+use rand::RngExt;
+mod rarity;
 use peer_binary_protocol::Piece;
+use rarity::Rarity;
 
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
@@ -29,6 +32,22 @@ use crate::{
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    // At most one duplicate while draining the final pieces.
+    duplicate: Option<PeerHandle>,
+}
+
+impl InflightPiece {
+    fn includes(&self, peer: PeerHandle) -> bool {
+        self.peer == peer || self.duplicate == Some(peer)
+    }
+
+    pub(crate) fn other(&self, peer: PeerHandle) -> Option<PeerHandle> {
+        if self.peer == peer {
+            self.duplicate
+        } else {
+            Some(self.peer)
+        }
+    }
 }
 
 /// Result of attempting to acquire a piece.
@@ -36,6 +55,8 @@ pub struct InflightPiece {
 pub enum AcquireResult {
     /// A new piece was reserved from the queue.
     Reserved(ValidPieceIndex),
+    /// A second peer is racing the remaining blocks of a final piece.
+    Endgame(ValidPieceIndex),
     /// A piece was stolen from a slower peer.
     Stolen {
         piece: ValidPieceIndex,
@@ -74,12 +95,16 @@ where
 /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
 /// (in-flight) and by which peer. This ensures that:
 ///
-/// - A piece is only assigned to one peer at a time (unless stolen)
+/// - A piece has one owner and at most one endgame helper
 /// - Pieces are properly requeued when a peer dies
 /// - State transitions maintain invariants
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    verifying: HashSet<ValidPieceIndex>,
+    availability: Vec<u32>,
+    rarity: Option<Rarity>,
+    picked_first: bool,
 }
 
 impl PieceTracker {
@@ -88,8 +113,12 @@ impl PieceTracker {
     /// Create a new PieceTracker wrapping the given ChunkTracker.
     pub fn new(chunks: ChunkTracker) -> Self {
         Self {
+            availability: vec![0; chunks.get_lengths().total_pieces() as usize],
+            rarity: None,
+            picked_first: chunks.get_hns().have_bytes != 0,
             chunks,
             inflight: HashMap::new(),
+            verifying: HashSet::new(),
         }
     }
 
@@ -104,74 +133,152 @@ impl PieceTracker {
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
         // Requeue all in-flight pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys() {
+        for piece in self.inflight.into_keys().chain(self.verifying) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
     }
 
-    // === PIECE ACQUISITION ===
+    // Updated under the same lock as reservations. Incoming bitfields are
+    // byte-padded, so never use trailing bits as piece indices.
+    pub(crate) fn change_availability(&mut self, bits: &crate::type_aliases::BS, added: bool) {
+        self.rarity = None;
+        let len = self.availability.len();
+        for index in bits.iter_ones().take_while(|&i| i < len) {
+            let count = &mut self.availability[index];
+            *count = if added {
+                count.saturating_add(1)
+            } else {
+                count.saturating_sub(1)
+            };
+        }
+    }
 
-    /// Attempt to acquire a piece for the requesting peer.
-    ///
-    /// The acquisition strategy is:
-    /// 1. Try to steal a piece from a peer that's 10x slower
-    /// 2. Try to reserve a piece from the queue (priority pieces first)
-    /// 3. Try to steal a piece from a peer that's 3x slower
-    ///
-    /// If `Stolen` is returned, the caller MUST call `peers.on_steal()` to notify
-    /// the old peer and update counters.
+    pub(crate) fn peer_have(&mut self, piece: ValidPieceIndex) {
+        let count = &mut self.availability[piece.get_usize()];
+        let old = *count;
+        *count = count.saturating_add(1);
+        if let Some(index) = self.rarity.as_mut()
+            && index.remove(piece, old)
+        {
+            index.insert(piece, *count);
+        }
+    }
+
+    pub(crate) fn wants_chunk(&self, peer: PeerHandle, chunk: &ChunkInfo) -> bool {
+        self.inflight
+            .get(&chunk.piece_index)
+            .is_some_and(|entry| entry.includes(peer))
+            && !self.chunks.chunk_received(chunk)
+    }
+
+    /// Respect explicit queue order before ordinary picking. When stealing,
+    /// notify the previous owner after releasing the torrent and peer locks.
     pub fn acquire_piece<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>) -> AcquireResult
     where
         I: Iterator<Item = ValidPieceIndex>,
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        // 1. Try steal with 10x threshold (very slow peer)
-        if let Some(result) = self.try_steal(&req, 10.0) {
-            return result;
-        }
-
-        // 2. Try reserve from priority_pieces then queued pieces
-        // First check priority pieces that aren't already downloaded or in-flight
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.verifying.contains(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
             }
         }
+        if req.file_priorities.is_empty() {
+            return AcquireResult::NoneAvailable;
+        }
 
-        // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
+        if self.picked_first && req.file_priorities.len() == req.file_infos.len() {
+            let index = self.rarity.get_or_insert_with(|| {
+                Rarity::new(
+                    &self.availability,
+                    self.chunks
+                        .iter_queued_pieces(req.file_priorities, req.file_infos)
+                        .filter(|p| !self.inflight.contains_key(p) && !self.verifying.contains(p)),
+                )
+            });
+            if let Some(piece) = index.choose(&req.peer_has_piece) {
+                return self.reserve_piece(piece, req.peer);
+            }
+        } else {
+            // Reservoir sampling picks uniformly among equal-rarity candidates
+            // without allocating a list of all outstanding pieces.
+            let mut rng = rand::rng();
+            let mut best = None;
+            let mut rarity = u32::MAX;
+            let mut ties = 0u64;
+            for piece in self
+                .chunks
+                .iter_queued_pieces(req.file_priorities, req.file_infos)
+            {
+                let count = if self.picked_first {
+                    self.availability[piece.get_usize()]
+                } else {
+                    0
+                };
+                if count > rarity
+                    || !(req.peer_has_piece)(piece)
+                    || self.inflight.contains_key(&piece)
+                    || self.verifying.contains(&piece)
+                {
+                    continue;
+                }
+                if count < rarity {
+                    rarity = count;
+                    ties = 0;
+                }
+                ties += 1;
+                if ties == 1 || rng.random_range(0..ties) == 0 {
+                    best = Some(piece);
+                }
+            }
+            if let Some(piece) = best {
                 return self.reserve_piece(piece, req.peer);
             }
         }
 
-        // 3. Try steal with 3x threshold (moderately slow peer)
+        // Only race ordinary downloads once all selected work is assigned.
+        // One helper per piece bounds redundant traffic and cancellation state.
+        if self.inflight.len() <= 16
+            && !self.chunks.has_queued_pieces()
+            && let Some((&piece, entry)) = self
+                .inflight
+                .iter_mut()
+                .filter(|(piece, entry)| {
+                    entry.peer != req.peer
+                        && entry.duplicate.is_none()
+                        && self.chunks.get_selected_pieces()[piece.get_usize()]
+                        && (req.peer_has_piece)(**piece)
+                })
+                .min_by_key(|(_, entry)| entry.started)
+        {
+            entry.duplicate = Some(req.peer);
+            return AcquireResult::Endgame(piece);
+        }
         if let Some(result) = self.try_steal(&req, 3.0) {
             return result;
         }
-
         AcquireResult::NoneAvailable
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
+        self.picked_first = true;
+        if let Some(index) = self.rarity.as_mut() {
+            index.remove(piece, self.availability[piece.get_usize()]);
+        }
         self.chunks.reserve_needed_piece(piece);
         self.inflight.insert(
             piece,
             InflightPiece {
                 peer,
                 started: Instant::now(),
+                duplicate: None,
             },
         );
         AcquireResult::Reserved(piece)
@@ -196,7 +303,7 @@ impl PieceTracker {
         let (piece, old_peer, _) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(_, info)| info.peer != req.peer && info.duplicate.is_none())
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
@@ -227,16 +334,20 @@ impl PieceTracker {
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
         let inflight = self.inflight.remove(&piece)?;
+        self.verifying.insert(piece);
         Some(inflight.started.elapsed())
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.verifying.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.verifying.remove(&piece);
+        self.rarity = None;
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
@@ -245,6 +356,15 @@ impl PieceTracker {
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
+        for entry in self.inflight.values_mut() {
+            if entry.duplicate == Some(peer) {
+                entry.duplicate = None;
+            } else if entry.peer == peer
+                && let Some(replacement) = entry.duplicate.take()
+            {
+                entry.peer = replacement;
+            }
+        }
         // Collect pieces to release (can't modify while iterating)
         let pieces_to_release: Vec<_> = self
             .inflight
@@ -256,6 +376,7 @@ impl PieceTracker {
         let count = pieces_to_release.len();
         for piece in pieces_to_release {
             self.inflight.remove(&piece);
+            self.rarity = None;
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         count
@@ -301,6 +422,7 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
+        self.rarity = None;
         self.chunks.update_only_files(file_infos, new_only_files)
     }
 
@@ -407,10 +529,9 @@ mod tests {
             can_steal: |_| true,
         });
 
-        // Should reserve piece 0 (first in queue)
         match result {
             AcquireResult::Reserved(piece) => {
-                assert_eq!(piece.get(), 0);
+                assert!(piece.get() < 5);
                 assert!(tracker.is_inflight(piece));
                 assert_eq!(tracker.inflight_count(), 1);
             }
@@ -427,9 +548,6 @@ mod tests {
         let file_priorities = make_default_file_priorities(&file_infos);
 
         // Peer only has piece 2 and later
-        // Note: iter_queued_pieces iterates in order: first, last, middle
-        // So for 0..5: 0, 4, 1, 2, 3
-        // With filter >= 2, we get 4 first (skips 0, takes 4)
         let result = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
@@ -442,7 +560,6 @@ mod tests {
 
         match result {
             AcquireResult::Reserved(piece) => {
-                // Got piece 4 (first one peer has in iteration order)
                 assert!(piece.get() >= 2, "Should have gotten a piece >= 2");
             }
             _ => panic!("Expected Reserved, got {:?}", result),
@@ -546,8 +663,7 @@ mod tests {
         let peer_a = peer(1);
         let peer_b = peer(2);
 
-        // Peer A reserves first two pieces (order: 0, 4, 1, 2, 3)
-        // So peer A gets pieces 0 and 4
+        // Peer A reserves two distinct pieces.
         let piece_a1 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
@@ -634,6 +750,7 @@ mod tests {
 
         assert_eq!(tracker.inflight_count(), 2);
 
+        let previously_reserved: Vec<_> = tracker.iter_inflight_pieces().collect();
         // Convert back to chunks (simulates pause)
         let chunks = tracker.into_chunks();
 
@@ -645,14 +762,13 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
-            peer_has_piece: |_| true,
+            peer_has_piece: |p| previously_reserved.contains(&p),
             can_steal: |_| true,
         });
 
-        // Should get piece 0 again (was requeued)
         match result {
-            AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
-            _ => panic!("Expected to reserve piece 0 after into_chunks"),
+            AcquireResult::Reserved(p) => assert!(previously_reserved.contains(&p)),
+            _ => panic!("Expected to reserve requeued piece after into_chunks"),
         }
     }
 
@@ -750,14 +866,14 @@ mod tests {
         let peer_a = peer(1);
         let peer_b = peer(2);
 
-        // Peer A reserves pieces 0 and 4 (first two in iteration order)
+        // Peer A reserves pieces 0 and 4
         let piece_0 = match tracker.acquire_piece(AcquireRequest {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
-            peer_has_piece: |_| true,
+            peer_has_piece: |p| p.get() == 0,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => {
@@ -773,7 +889,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
-            peer_has_piece: |_| true,
+            peer_has_piece: |p| p.get() == 4,
             can_steal: |_| true,
         }) {
             AcquireResult::Reserved(p) => {
@@ -809,5 +925,114 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+    fn ordinary(tracker: &mut PieceTracker, id: u8) -> AcquireResult {
+        let files = make_test_file_infos(tracker.chunks().get_lengths().total_pieces());
+        tracker.acquire_piece(AcquireRequest {
+            peer: peer(id),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &[0],
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        })
+    }
+
+    #[test]
+    fn picker_starts_randomly_then_favors_rarest_remaining_piece() {
+        let mut starts = HashSet::new();
+        for _ in 0..32 {
+            let mut tracker = PieceTracker::new(make_test_chunk_tracker(8));
+            let AcquireResult::Reserved(first) = ordinary(&mut tracker, 1) else {
+                panic!("missing first piece")
+            };
+            starts.insert(first);
+            let rare = tracker
+                .chunks()
+                .get_lengths()
+                .validate_piece_index((first.get() + 1) % 8)
+                .unwrap();
+            let mut bits = BF::from_boxed_slice(vec![255; 1].into_boxed_slice());
+            tracker.change_availability(&bits, true);
+            bits.set(rare.get_usize(), false);
+            tracker.change_availability(&bits, true);
+            assert!(matches!(ordinary(&mut tracker, 2), AcquireResult::Reserved(p) if p == rare));
+            tracker.change_availability(&bits, false);
+            assert_eq!(&tracker.availability, &[1; 8]);
+            tracker.peer_have(rare);
+            assert_eq!(tracker.availability[rare.get_usize()], 2);
+        }
+        assert!(starts.len() > 1);
+    }
+
+    #[test]
+    fn picker_endgame_bounds_duplicates_and_promotes_surviving_peer() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(2));
+        let AcquireResult::Reserved(first) = ordinary(&mut tracker, 1) else {
+            panic!()
+        };
+        let AcquireResult::Reserved(second) = ordinary(&mut tracker, 2) else {
+            panic!()
+        };
+        let AcquireResult::Endgame(raced) = ordinary(&mut tracker, 3) else {
+            panic!()
+        };
+        let AcquireResult::Endgame(other) = ordinary(&mut tracker, 4) else {
+            panic!()
+        };
+        assert_ne!(raced, other);
+        assert!(matches!(
+            ordinary(&mut tracker, 5),
+            AcquireResult::NoneAvailable
+        ));
+        let lengths = *tracker.chunks().get_lengths();
+        let chunk = lengths.iter_chunk_infos(raced).next().unwrap();
+        let owner = if raced == first {
+            peer(1)
+        } else {
+            assert_eq!(raced, second);
+            peer(2)
+        };
+        assert!(tracker.wants_chunk(peer(3), &chunk));
+        assert!(tracker.wants_chunk(owner, &chunk));
+        assert_eq!(tracker.release_pieces_owned_by(owner), 0);
+        assert_eq!(tracker.get_inflight(raced).unwrap().peer, peer(3));
+        assert!(!tracker.wants_chunk(owner, &chunk));
+        tracker.take_inflight(raced).unwrap();
+        assert!(!tracker.wants_chunk(peer(3), &chunk));
+        tracker.mark_piece_hash_ok(raced);
+        assert!(tracker.chunks().is_piece_have(raced));
+    }
+
+    #[test]
+    fn picker_no_background_work_while_verifying_or_when_queue_disabled() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let files = make_test_file_infos(1);
+        let AcquireResult::Reserved(first) = ordinary(&mut tracker, 1) else {
+            panic!()
+        };
+        let request = |priority: Vec<_>| AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::ZERO),
+            priority_pieces: priority.into_iter(),
+            file_priorities: &[],
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        };
+        assert!(matches!(
+            tracker.acquire_piece(request(vec![])),
+            AcquireResult::NoneAvailable
+        ));
+        tracker.take_inflight(first);
+        assert!(matches!(
+            tracker.acquire_piece(request(vec![first])),
+            AcquireResult::NoneAvailable
+        ));
+        tracker.mark_piece_hash_failed(first);
+        assert!(
+            matches!(tracker.acquire_piece(request(vec![first])), AcquireResult::Reserved(p) if p == first)
+        );
     }
 }

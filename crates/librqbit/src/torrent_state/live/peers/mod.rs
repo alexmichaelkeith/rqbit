@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 use crate::{
     Error,
     torrent_state::utils::{TimedExistence, atomic_inc},
-    type_aliases::{BF, PeerHandle},
+    type_aliases::PeerHandle,
 };
 
 use self::stats::{AggregatePeerStats, AggregatePeerStatsAtomic};
@@ -111,10 +111,11 @@ impl PeerStates {
         })
     }
 
+    #[cfg(test)]
     pub fn update_bitfield(
         &self,
         handle: PeerHandle,
-        bitfield: BF,
+        bitfield: crate::type_aliases::BF,
         total_pieces: usize,
     ) -> Option<()> {
         self.with_live_mut(handle, "update_bitfield", |live| {
@@ -185,7 +186,7 @@ mod tests {
     use librqbit_core::hash_id::Id20;
 
     use super::*;
-    use crate::stream_connect::ConnectionKind;
+    use crate::{stream_connect::ConnectionKind, type_aliases::BF};
 
     const TOTAL_PIECES: usize = 8;
 

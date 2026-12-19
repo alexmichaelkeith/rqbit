@@ -269,10 +269,9 @@ pub(crate) struct LivePeerState {
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
 
-    // Bounded tolerance for chunks that arrive after we cancel requests.
-    // This is intentionally approximate: we track a count instead of storing every
-    // canceled chunk, so a peer is not disconnected for racing our cancel messages.
-    late_cancelled_request_tolerance: u32,
+    // Endgame duplicates may already be on the wire. Only accept matching
+    // late blocks, and forget old cancellations even if the peer obeys them.
+    canceled: std::collections::VecDeque<ChunkInfo>,
 
     request_slots_changed: Arc<Notify>,
 
@@ -296,7 +295,7 @@ impl LivePeerState {
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
-            late_cancelled_request_tolerance: 0,
+            canceled: Default::default(),
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
@@ -325,36 +324,40 @@ impl LivePeerState {
             return RemoveInflightRequestResult::Expected;
         }
 
-        if self.late_cancelled_request_tolerance > 0 {
-            // This may be any unexpected chunk, not necessarily the exact canceled
-            // one, but the tolerance is bounded by cancels we sent.
-            self.late_cancelled_request_tolerance -= 1;
+        if let Some(i) = self.canceled.iter().position(|request| request == chunk) {
+            self.canceled.remove(i);
             RemoveInflightRequestResult::LateCanceled
         } else {
             RemoveInflightRequestResult::Unexpected
         }
     }
 
-    pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
-        let tx = &self.tx;
-        let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
-        let before = self.inflight_requests.len();
-        self.inflight_requests.retain(|req| {
-            if req.piece_index == piece {
-                let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: piece.get(),
-                    begin: req.offset,
-                    length: req.size,
+    pub fn cancel_inflight_chunk(&mut self, chunk: &ChunkInfo) {
+        if self.inflight_requests.remove(chunk) {
+            let _ = self
+                .tx
+                .send(WriterRequest::Message(Message::Cancel(Request {
+                    index: chunk.piece_index.get(),
+                    begin: chunk.offset,
+                    length: chunk.size,
                 })));
-                *late_cancelled_request_tolerance += 1;
-                false
-            } else {
-                true
+            if self.canceled.len() >= 512 {
+                self.canceled.pop_front();
             }
-        });
-
-        if self.inflight_requests.len() != before {
+            self.canceled.push_back(*chunk);
             self.request_slots_changed.notify_waiters();
+        }
+    }
+
+    pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+        let requests: Vec<_> = self
+            .inflight_requests
+            .iter()
+            .filter(|req| req.piece_index == piece)
+            .copied()
+            .collect();
+        for chunk in requests {
+            self.cancel_inflight_chunk(&chunk);
         }
     }
 
@@ -371,4 +374,40 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn piece_tracker_endgame_cancels_only_the_matching_pending_block() {
+        use librqbit_core::lengths::Lengths;
+        let lengths = Lengths::new(32768, 32768).unwrap();
+        let chunks = lengths
+            .iter_chunk_infos(lengths.validate_piece_index(0).unwrap())
+            .collect::<Vec<_>>();
+        let (tx, mut rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::new([1; 20]), tx, false, ConnectionKind::Tcp);
+        assert!(live.add_inflight_request(chunks[1]));
+        live.cancel_inflight_chunk(&chunks[1]);
+        live.cancel_inflight_chunk(&chunks[1]);
+        assert_eq!(live.requested_inflight_count(), 0);
+        let WriterRequest::Message(Message::Cancel(r)) = rx.try_recv().unwrap() else {
+            panic!("missing cancel")
+        };
+        assert_eq!((r.index, r.begin, r.length), (0, 16384, 16384));
+        assert!(rx.is_empty());
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[0]),
+            RemoveInflightRequestResult::Unexpected
+        ));
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[1]),
+            RemoveInflightRequestResult::LateCanceled
+        ));
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[1]),
+            RemoveInflightRequestResult::Unexpected
+        ));
+    }
 }

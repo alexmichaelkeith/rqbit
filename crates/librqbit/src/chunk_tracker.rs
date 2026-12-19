@@ -286,6 +286,14 @@ impl ChunkTracker {
         }
     }
 
+    pub(crate) fn has_queued_pieces(&self) -> bool {
+        self.queue_pieces.any()
+    }
+
+    pub(crate) fn chunk_received(&self, chunk: &ChunkInfo) -> bool {
+        self.chunk_status[chunk.absolute_index as usize]
+    }
+
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
         self.have
             .as_slice()
