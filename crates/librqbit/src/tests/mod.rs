@@ -4,6 +4,7 @@ mod e2e_another_local_client;
 mod e2e_padded_files;
 mod e2e_piece_requests;
 mod e2e_stream;
+mod magnet_metadata;
 mod peer_recovery;
 mod piece_snapshot;
 mod storage_edits;

@@ -44,6 +44,9 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     let mut addrs = addrs_stream;
 
     debug_assert!(peer_limit > 0);
+    // Metadata is verified independently for every candidate. Limit concurrent
+    // copies of a large info dictionary even when payload peers are unlimited.
+    let peer_limit = peer_limit.min(8);
 
     let read_info_guarded = |addr| {
         let connector = connector.clone();

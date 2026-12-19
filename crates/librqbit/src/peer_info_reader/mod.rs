@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 mod layers;
 use bencode::from_bytes;
@@ -22,7 +22,7 @@ use peer_binary_protocol::{
     },
 };
 use sha1w::{ISha1, Sha1};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Notify, mpsc::UnboundedSender};
 use tracing::trace;
 
 use crate::{
@@ -46,7 +46,12 @@ pub(crate) async fn read_metainfo_from_peer(
 ) -> anyhow::Result<TorrentAndInfoBytes> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel::<TorrentAndInfoBytes>();
     let (writer_tx, writer_rx) = tokio::sync::mpsc::unbounded_channel::<WriterRequest>();
+    let progress = Arc::new(Notify::new());
+    let idle = peer_connection_options
+        .and_then(|opts| opts.read_write_timeout)
+        .unwrap_or(Duration::from_secs(10));
     let handler = Handler {
+        progress: progress.clone(),
         addr,
         info_hash,
         writer_tx,
@@ -66,12 +71,22 @@ pub(crate) async fn read_metainfo_from_peer(
         connector,
     );
 
+    // Connection establishment and negotiation have their own deadlines.
+    // Once the handshake succeeds, keepalives must not monopolize a slot.
+    let stalled = async {
+        progress.notified().await;
+        while tokio::time::timeout(idle, progress.notified())
+            .await
+            .is_ok()
+        {}
+    };
     let result_reader = result_rx;
     let (_, brx) = tokio::sync::broadcast::channel(1);
     let connection_runner = async move { connection.manage_peer_outgoing(writer_rx, brx).await };
 
     tokio::select! {
         result = result_reader => Ok(result?),
+        _ = stalled => anyhow::bail!("metadata transfer made no progress"),
         whatever = connection_runner => match whatever {
             Ok(_) => anyhow::bail!("connection runner completed first"),
             Err(e) => Err(e.into())
@@ -79,8 +94,11 @@ pub(crate) async fn read_metainfo_from_peer(
     }
 }
 
-#[derive(Default)]
+const REQUEST_WINDOW: usize = 8;
+
 struct HandlerLocked {
+    first_missing: usize,
+    requested_end: usize,
     metadata_size: u32,
     total_pieces: usize,
     buffer: Vec<u8>,
@@ -89,21 +107,33 @@ struct HandlerLocked {
 
 impl HandlerLocked {
     fn new(metadata_size: u32) -> anyhow::Result<Self> {
-        if metadata_size > 32 * 1024 * 1024 {
-            anyhow::bail!("metadata size {} is too big", metadata_size);
-        }
-        let buffer = vec![0u8; metadata_size as usize];
-        let total_pieces: usize = (metadata_size as u64)
-            .div_ceil(CHUNK_SIZE as u64)
-            .try_into()?;
-        let received_pieces = vec![false; total_pieces];
+        anyhow::ensure!(
+            (1..=32 * 1024 * 1024).contains(&metadata_size),
+            "invalid metadata size {metadata_size}"
+        );
+        let total_pieces = metadata_size.div_ceil(CHUNK_SIZE) as usize;
         Ok(Self {
             metadata_size,
-            received_pieces,
-            buffer,
+            first_missing: 0,
+            requested_end: 0,
+            received_pieces: vec![false; total_pieces],
+            // A handshake by itself should never reserve 32 MiB.
+            buffer: Vec::new(),
             total_pieces,
         })
     }
+
+    fn fill_window(&mut self, tx: &UnboundedSender<WriterRequest>) -> anyhow::Result<()> {
+        let end = self.total_pieces.min(self.first_missing + REQUEST_WINDOW);
+        while self.requested_end < end {
+            tx.send(WriterRequest::Message(Message::Extended(
+                ExtendedMessage::UtMetadata(UtMetadata::Request(self.requested_end.try_into()?)),
+            )))?;
+            self.requested_end += 1;
+        }
+        Ok(())
+    }
+
     fn piece_size(&self, index: u32) -> usize {
         if index as usize == self.total_pieces - 1 {
             last_element_size(self.metadata_size as u64, CHUNK_SIZE as u64)
@@ -120,9 +150,14 @@ impl HandlerLocked {
         expected_v2: Option<Id32>,
     ) -> anyhow::Result<bool> {
         let piece = d.piece();
-        if piece as usize >= self.total_pieces {
-            anyhow::bail!("wrong index");
-        }
+        anyhow::ensure!(
+            d.total_size() == self.metadata_size,
+            "metadata size changed"
+        );
+        anyhow::ensure!(
+            (piece as usize) < self.requested_end,
+            "unrequested metadata piece"
+        );
         let offset = (piece * CHUNK_SIZE) as usize;
         let size = self.piece_size(piece);
         if d.len() != size {
@@ -136,10 +171,17 @@ impl HandlerLocked {
         if self.received_pieces[piece as usize] {
             anyhow::bail!("already received piece {}", piece);
         }
-        d.copy_to_slice(&mut self.buffer[offset..offset + d.len()]);
+        let end = offset + size;
+        if end > self.buffer.len() {
+            self.buffer.resize(end, 0);
+        }
+        d.copy_to_slice(&mut self.buffer[offset..end]);
         self.received_pieces[piece as usize] = true;
 
-        if self.received_pieces.iter().all(|p| *p) {
+        while self.received_pieces.get(self.first_missing) == Some(&true) {
+            self.first_missing += 1;
+        }
+        if self.first_missing == self.total_pieces {
             if let Some(id) = expected_v2 {
                 use sha1w::{ISha256, Sha256};
                 let mut hash = Sha256::new();
@@ -173,6 +215,7 @@ pub(crate) type TorrentAndInfoBytes = (
 );
 
 struct Handler {
+    progress: Arc<Notify>,
     addr: SocketAddr,
     info_hash: Id20,
     writer_tx: UnboundedSender<WriterRequest>,
@@ -227,6 +270,7 @@ impl PeerConnectionHandler for Handler {
                 "this peer does not support extended handshaking, which is a prerequisite to download metadata"
             )
         }
+        self.progress.notify_one();
         Ok(())
     }
 
@@ -240,8 +284,10 @@ impl PeerConnectionHandler for Handler {
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("unsolicited metadata"))?;
                 if !state.record_piece(&data, &self.info_hash, self.expected_v2)? {
-                    return Ok(());
+                    self.progress.notify_one();
+                    return state.fill_window(&self.writer_tx);
                 }
+                self.progress.notify_one();
                 let buf = Bytes::from(locked.take().unwrap().buffer);
                 drop(locked);
                 // A btih-only magnet may still describe a hybrid. Obtain
@@ -255,6 +301,9 @@ impl PeerConnectionHandler for Handler {
                     .clone_to_owned(Some(&buf));
                 self.finish((info, ByteBufOwned(buf), None))
             }
+            Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Reject(_))) => {
+                anyhow::bail!("peer rejected metadata request");
+            }
             Message::Hashes(HashMessage::Hashes(request, hashes)) => {
                 let mut reader = self
                     .layers
@@ -262,6 +311,7 @@ impl PeerConnectionHandler for Handler {
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("unsolicited hashes"))?;
                 reader.receive(request, hashes)?;
+                self.progress.notify_one();
                 self.request_next_layer(reader)
             }
             Message::Hashes(HashMessage::Reject(_)) => {
@@ -298,30 +348,20 @@ impl PeerConnectionHandler for Handler {
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
-        let metadata_size = match extended_handshake.metadata_size {
-            Some(metadata_size) => metadata_size,
-            None => anyhow::bail!("peer does not have metadata_size"),
-        };
-
-        if extended_handshake.m.ut_metadata.is_none() {
-            anyhow::bail!("peer does not support ut_metadata");
-        }
-
+        // Later BEP 10 handshakes can update unrelated extensions.
         if self.locked.read().is_some() || self.layers.lock().is_some() {
             return Ok(());
         }
-
-        let inner = HandlerLocked::new(metadata_size)?;
-        let total_pieces = inner.total_pieces;
-
-        self.locked.write().replace(inner);
-
-        for i in 0..total_pieces {
-            self.writer_tx
-                .send(WriterRequest::Message(Message::Extended(
-                    ExtendedMessage::UtMetadata(UtMetadata::Request(i.try_into()?)),
-                )))?;
+        let size = extended_handshake
+            .metadata_size
+            .ok_or_else(|| anyhow::anyhow!("peer does not have metadata_size"))?;
+        if extended_handshake.m.ut_metadata.unwrap_or(0) == 0 {
+            anyhow::bail!("peer does not support ut_metadata");
         }
+        let mut inner = HandlerLocked::new(size)?;
+        inner.fill_window(&self.writer_tx)?;
+        self.locked.write().replace(inner);
+        self.progress.notify_one();
         Ok(())
     }
 
@@ -331,5 +371,45 @@ impl PeerConnectionHandler for Handler {
 
     fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnet_metadata_window_is_lazy_bounded_and_handles_out_of_order_data() -> anyhow::Result<()>
+    {
+        assert!(HandlerLocked::new(0).is_err());
+        assert!(HandlerLocked::new((32 << 20) + 1).is_err());
+        let mut state = HandlerLocked::new(32 << 20)?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.fill_window(&tx)?;
+        assert_eq!(state.buffer.capacity(), 0);
+        for expected in 0..REQUEST_WINDOW {
+            let WriterRequest::Message(Message::Extended(ExtendedMessage::UtMetadata(
+                UtMetadata::Request(id),
+            ))) = rx.try_recv()?
+            else {
+                panic!("expected metadata request")
+            };
+            assert_eq!(id, expected as u32);
+        }
+        assert!(rx.is_empty());
+        let hash = Id20::new([0; 20]);
+        let body = vec![1u8; CHUNK_SIZE as usize];
+        let data = |piece, total| UtMetadataData::from_bytes(piece, total, ByteBuf(&body));
+        assert!(state.record_piece(&data(8, 32 << 20), &hash, None).is_err());
+        assert!(state.record_piece(&data(0, 31 << 20), &hash, None).is_err());
+        assert!(!state.record_piece(&data(1, 32 << 20), &hash, None)?);
+        assert!(state.record_piece(&data(1, 32 << 20), &hash, None).is_err());
+        state.fill_window(&tx)?;
+        assert!(rx.is_empty());
+        assert!(!state.record_piece(&data(0, 32 << 20), &hash, None)?);
+        state.fill_window(&tx)?;
+        assert_eq!(rx.len(), 2);
+        assert_eq!(state.buffer.len(), 2 * CHUNK_SIZE as usize);
+        Ok(())
     }
 }
