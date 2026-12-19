@@ -1,10 +1,13 @@
 use arc_swap::ArcSwapOption;
-use governor::DefaultDirectRateLimiter as RateLimiter;
-use governor::Quota;
+use governor::InsufficientCapacity;
 use serde::Deserialize;
 use serde::Serialize;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use tokio::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 #[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitsConfig {
@@ -14,7 +17,61 @@ pub struct LimitsConfig {
 
 struct ConfiguredRate {
     bps: NonZeroU32,
-    limiter: RateLimiter,
+    // One waiting peer sleeps at a time. Tokio's FIFO mutex gives every
+    // peer a turn, and dropping the wait spends no bytes.
+    bucket: Mutex<ByteBucket>,
+}
+
+// Credit in billionths of a byte. Rounding a *per-byte* interval down to
+// whole nanoseconds overpays fast connections, reaching zero above 1 GB/s.
+// Rounding only the wait for a complete block avoids this and keeps the
+// fractional remainder between calls, including short final pieces.
+const SCALE: u128 = 1_000_000_000;
+
+struct ByteBucket {
+    last: Instant,
+    credit: u128,
+}
+
+impl ConfiguredRate {
+    fn burst(bps: NonZeroU32) -> u32 {
+        bps.get().max(librqbit_core::constants::CHUNK_SIZE)
+    }
+
+    fn new(bps: NonZeroU32) -> Self {
+        Self {
+            bps,
+            bucket: Mutex::new(ByteBucket {
+                last: Instant::now(),
+                credit: u128::from(Self::burst(bps)) * SCALE,
+            }),
+        }
+    }
+
+    async fn acquire(&self, size: NonZeroU32) -> crate::Result<()> {
+        let burst = Self::burst(self.bps);
+        if size.get() > burst {
+            return Err(InsufficientCapacity(burst).into());
+        }
+        let cost = u128::from(size.get()) * SCALE;
+        let ceiling = u128::from(burst) * SCALE;
+        let rate = u128::from(self.bps.get());
+        let mut bucket = self.bucket.lock().await;
+        loop {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(bucket.last).as_nanos();
+            bucket.last = now;
+            bucket.credit = (bucket.credit + elapsed * rate).min(ceiling);
+            if bucket.credit >= cost {
+                bucket.credit -= cost;
+                return Ok(());
+            }
+            // At the minimum rate a single wait cannot exceed one block
+            // in seconds. Recheck on wake so timer granularity never adds debt.
+            let wait_ns = (cost - bucket.credit).div_ceil(rate) as u64;
+            tokio::time::sleep_until(now + Duration::from_nanos(wait_ns)).await;
+        }
+    }
 }
 
 struct Limit {
@@ -24,14 +81,7 @@ struct Limit {
 
 impl Limit {
     fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<ConfiguredRate>> {
-        let bps = bps?;
-        // A full block must fit even when the configured rate is lower than
-        // one block/second. Governor accounts for the debt on the next request.
-        let burst = bps.max(NonZeroU32::new(librqbit_core::constants::CHUNK_SIZE).unwrap());
-        Some(Arc::new(ConfiguredRate {
-            bps,
-            limiter: RateLimiter::direct(Quota::per_second(bps).allow_burst(burst)),
-        }))
+        bps.map(|rate| Arc::new(ConfiguredRate::new(rate)))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -48,11 +98,9 @@ impl Limit {
                 return Ok(());
             };
             tokio::select! {
+                biased;
                 _ = changed => continue,
-                result = rl.limiter.until_n_ready(size) => {
-                    result?;
-                    return Ok(());
-                }
+                result = rl.acquire(size) => return result,
             }
         }
     }
@@ -225,5 +273,63 @@ mod tests {
             futures::poll!(&mut wait),
             std::task::Poll::Ready(Ok(()))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn torrent_limits_keep_exact_byte_rates_above_one_gigabyte_per_second() {
+        for bps in [700_000_000, 1_000_000_001, u32::MAX] {
+            let size = NonZeroU32::new(bps).unwrap();
+            let limits = Limits::new(LimitsConfig {
+                download_bps: Some(size),
+                upload_bps: None,
+            });
+            limits.prepare_for_download(size).await.unwrap();
+            let waiting = limits.prepare_for_download(size);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(999)).await;
+            assert!(futures::poll!(&mut waiting).is_pending());
+            tokio::time::advance(Duration::from_millis(2)).await;
+            assert!(matches!(
+                futures::poll!(&mut waiting),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn torrent_limits_cancellation_preserves_credit_and_fifo_order() {
+        let limits = Limits::new(LimitsConfig {
+            upload_bps: NonZeroU32::new(3),
+            download_bps: None,
+        });
+        let block = NonZeroU32::new(librqbit_core::constants::CHUNK_SIZE).unwrap();
+        let one = NonZeroU32::new(1).unwrap();
+        limits.prepare_for_upload(block).await.unwrap();
+        let mut slow = Box::pin(limits.prepare_for_upload(block));
+        let next = limits.prepare_for_upload(one);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut slow).is_pending());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        // A short piece should not repeatedly jump ahead of a block.
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(slow);
+        assert!(matches!(
+            futures::poll!(&mut next),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        // Half a byte of credit remains. No per-call rounding of fractions.
+        tokio::time::advance(Duration::from_millis(167)).await;
+        let mut third = Box::pin(limits.prepare_for_upload(one));
+        assert!(matches!(
+            futures::poll!(&mut third),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(
+            limits
+                .prepare_for_upload(NonZeroU32::new(block.get() + 1).unwrap())
+                .await
+                .is_err()
+        );
     }
 }
