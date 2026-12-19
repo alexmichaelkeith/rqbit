@@ -26,7 +26,9 @@ use super::MY_EXTENDED_UT_METADATA;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct PeerExtendedMessageIds {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_metadata: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ut_pex: Option<u8>,
 }
 
@@ -196,6 +198,18 @@ mod tests {
             let msg = res.unwrap();
             assert!(matches!(msg, ExtendedMessage::Handshake(..)));
         }
+    }
+
+    #[test]
+    fn private_handshake_omits_peer_exchange() {
+        let msg = ExtendedMessage::Handshake(ExtendedHandshake::<ByteBuf>::default());
+        let mut buf = [0u8; 100];
+        let sz = msg
+            .serialize(&mut buf, &|| PeerExtendedMessageIds::my())
+            .unwrap();
+        assert!(!buf[..sz].windows(6).any(|w| w == b"ut_pex"));
+        let de = ExtendedMessage::deserialize(DoubleBufHelper::new(&buf[..sz], &[])).unwrap();
+        assert_eq!(msg, de);
     }
 
     #[test]

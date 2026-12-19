@@ -42,6 +42,7 @@
 pub mod peer;
 pub mod peers;
 pub mod stats;
+mod trackers;
 
 use std::{
     borrow::Cow,
@@ -188,7 +189,9 @@ pub struct TorrentStateLive {
 
     per_piece_locks: Vec<RwLock<()>>,
 
-    stats: AtomicStats,
+    stats: Arc<AtomicStats>,
+    trackers: Mutex<Option<tracker_comms::TrackerHandle>>,
+    private_peers: Option<Arc<Mutex<trackers::PrivatePeers>>>,
     lengths: Lengths,
 
     // Limits how many active (occupying network resources) peers there are at a moment in time.
@@ -280,10 +283,12 @@ impl TorrentStateLive {
                 unflushed_bitv_bytes: 0,
             }),
             files: paused.files,
-            stats: AtomicStats {
+            stats: Arc::new(AtomicStats {
                 have_bytes: AtomicU64::new(have_bytes),
                 ..Default::default()
-            },
+            }),
+            trackers: Default::default(),
+            private_peers: paused.metadata.info.info().private.then(Default::default),
             lengths,
             peer_semaphore: Arc::new(Semaphore::new(
                 paused.shared.options.peer_limit.unwrap_or(128),
@@ -477,6 +482,7 @@ impl TorrentStateLive {
         rx: PeerRx,
         permit: OwnedSemaphorePermit,
     ) -> crate::Result<()> {
+        let lifetime = self.peer_lifetime(None).expect("incoming connection");
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
@@ -507,6 +513,8 @@ impl TorrentStateLive {
         let requester = handler.task_peer_chunk_requester();
 
         let res = tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => Ok(()),
             r = requester => {r}
             r = peer_connection.manage_peer_incoming(
                 rx,
@@ -535,6 +543,10 @@ impl TorrentStateLive {
         permit: OwnedSemaphorePermit,
     ) -> crate::Result<()> {
         let state = self;
+        let Some(lifetime) = state.peer_lifetime(Some(addr)) else {
+            state.peers.drop_peer(addr);
+            return Ok(());
+        };
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
         let counters = state
             .peers
@@ -585,6 +597,8 @@ impl TorrentStateLive {
             .outgoing_connection_attempts
             .fetch_add(1, Ordering::Relaxed);
         let res = tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => Ok(()),
             r = requester => {r}
             r = conn_manager => {r}
         };
@@ -1177,6 +1191,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_uploaded_bytes(&self, bytes: u32) {
+        self.state
+            .shared
+            .transfers
+            .uploaded
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         self.counters
             .uploaded_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -1278,6 +1297,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
+        if self.state.metadata.info.info().private {
+            handshake.m.ut_pex = None;
+            handshake.m.ut_metadata = None;
+            return Ok(());
+        }
         let info_bytes = &self.state.metadata.info_bytes;
         if !info_bytes.is_empty()
             && let Ok(len) = info_bytes.len().try_into()
@@ -1860,6 +1884,11 @@ impl PeerHandler {
             })
             .context("peer not found")??;
 
+        self.state
+            .shared
+            .transfers
+            .downloaded
+            .fetch_add(piece.len() as u64, Ordering::Relaxed);
         if !should_process {
             return Ok(());
         }
@@ -1998,10 +2027,15 @@ impl PeerHandler {
                         // This counter is used to compute "is_finished", so using
                         // stronger ordering.
                         .fetch_add(1, Ordering::Release);
-                    state
+                    let before = state
                         .stats
                         .have_bytes
-                        .fetch_add(piece_len, Ordering::Relaxed);
+                        .fetch_add(piece_len, Ordering::Release);
+                    if before + piece_len == state.lengths.total_length()
+                        && let Some(handle) = state.trackers.lock().as_ref()
+                    {
+                        handle.completed();
+                    }
                     #[allow(clippy::cast_possible_truncation)]
                     state.stats.total_piece_download_ms.fetch_add(
                         full_piece_download_time.as_millis() as u64,

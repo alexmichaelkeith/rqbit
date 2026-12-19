@@ -1,0 +1,189 @@
+use std::{net::Ipv4Addr, time::Duration};
+
+use anyhow::{Context, ensure};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::mpsc,
+    time::timeout,
+};
+use url::Url;
+
+use crate::{AddTorrent, AddTorrentOptions, ListenerOptions, Session, SessionOptions};
+
+// A single-file BEP 52 hybrid. Both hashes are over the three bytes "abc".
+fn metainfo(base: &str) -> Vec<u8> {
+    let mut data = b"d8:announce".to_vec();
+    let append = |data: &mut Vec<u8>, suffix: &str| {
+        let url = format!("{base}/{suffix}");
+        data.extend_from_slice(format!("{}:{url}", url.len()).as_bytes());
+    };
+    append(&mut data, "ignored");
+    data.extend_from_slice(b"13:announce-listll");
+    append(&mut data, "unavailable");
+    data.extend_from_slice(b"el");
+    append(&mut data, "backup");
+    data.extend_from_slice(b"ee4:infod9:file treed4:testd0:d6:lengthi3e11:pieces root32:");
+    data.extend_from_slice(
+        &hex::decode("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap(),
+    );
+    data.extend_from_slice(
+        b"eee6:lengthi3e12:meta versioni2e4:name4:test12:piece lengthi16384e6:pieces20:",
+    );
+    data.extend_from_slice(&hex::decode("a9993e364706816aba3e25717850c26c9cd0d89d").unwrap());
+    data.extend_from_slice(b"7:privatei1ee12:piece layersdee");
+    data
+}
+
+fn isolated() -> SessionOptions {
+    SessionOptions {
+        dht: None,
+        listen: None,
+        disable_local_service_discovery: true,
+        ..Default::default()
+    }
+}
+
+async fn tracker(
+    listener: TcpListener,
+    seed_port: u16,
+    seen: mpsc::UnboundedSender<Url>,
+) -> anyhow::Result<()> {
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        let target = line.split_whitespace().nth(1).context("request")?;
+        let url = Url::parse(&format!("http://localhost{target}"))?;
+        let mut body = b"d8:intervali3600e5:peers6:".to_vec();
+        body.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        body.extend_from_slice(&seed_port.to_be_bytes());
+        body.push(b'e');
+        if url.path() != "/backup" {
+            body = b"d14:failure reason4:busye".to_vec();
+        }
+        seen.send(url)?;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let socket = reader.get_mut();
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+    }
+}
+
+async fn expect(
+    seen: &mut mpsc::UnboundedReceiver<Url>,
+    path: &str,
+    event: &str,
+    downloaded: u64,
+    left: u64,
+) -> anyhow::Result<()> {
+    let url = timeout(Duration::from_secs(6), seen.recv())
+        .await?
+        .context("tracker stopped")?;
+    let fields = url
+        .query_pairs()
+        .collect::<std::collections::HashMap<_, _>>();
+    ensure!(url.path() == path, "unexpected tracker {}", url.path());
+    assert_eq!(fields["event"], event);
+    assert_eq!(fields["downloaded"], downloaded.to_string());
+    assert_eq!(fields["left"], left.to_string());
+    assert_eq!(fields["uploaded"], "0");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_tracker_tiers_complete_once_and_stop_on_pause_delete_shutdown()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let torrent = metainfo(&base);
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("test"), b"abc")?;
+    let seeder = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let seed = seeder
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seed")?;
+    timeout(Duration::from_secs(5), seed.wait_until_completed()).await??;
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(tracker(listener, seeder.listen_addr().unwrap().port(), tx));
+    let destination = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        destination.path().into(),
+        SessionOptions {
+            trackers: [Url::parse(&format!("{base}/global"))?]
+                .into_iter()
+                .collect(),
+            ..isolated()
+        },
+    )
+    .await?;
+    let add = || {
+        session.add_torrent(
+            AddTorrent::from_bytes(torrent.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                trackers: Some(vec![format!("{base}/custom")]),
+                initial_peers: Some(vec![(Ipv4Addr::LOCALHOST, 1).into()]),
+                ..Default::default()
+            }),
+        )
+    };
+    let handle = add().await?.into_handle().context("client")?;
+    assert_eq!(handle.shared().trackers.len(), 2);
+    assert!(handle.shared().options.initial_peers.is_empty());
+    assert!(
+        session
+            .make_peer_rx_managed_torrent(&handle, true)
+            .is_none()
+    );
+    expect(&mut seen, "/unavailable", "started", 0, 3).await?;
+    expect(&mut seen, "/backup", "started", 0, 3).await?;
+    expect(&mut seen, "/backup", "completed", 3, 0).await?;
+    assert_eq!(std::fs::read(destination.path().join("test"))?, b"abc");
+    session.pause(&handle).await?;
+    expect(&mut seen, "/backup", "stopped", 3, 0).await?;
+    session.unpause(&handle).await?;
+    expect(&mut seen, "/unavailable", "started", 3, 0).await?;
+    expect(&mut seen, "/backup", "started", 3, 0).await?;
+    session.delete(handle.id().into(), false).await?;
+    expect(&mut seen, "/backup", "stopped", 3, 0).await?;
+    let again = add().await?.into_handle().context("readded")?;
+    timeout(Duration::from_secs(5), again.wait_until_completed()).await??;
+    expect(&mut seen, "/unavailable", "started", 0, 0).await?;
+    expect(&mut seen, "/backup", "started", 0, 0).await?;
+    tokio::join!(session.stop(), seeder.stop());
+    expect(&mut seen, "/backup", "stopped", 0, 0).await?;
+    assert!(seen.is_empty());
+    server.abort();
+    Ok(())
+}

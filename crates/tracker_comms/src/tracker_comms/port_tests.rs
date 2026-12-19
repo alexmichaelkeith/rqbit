@@ -205,3 +205,126 @@ async fn udp_monitor_reannounces_latest_port_on_the_wire() {
     let _ = monitor.await;
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn udp_lifecycle_reports_real_traffic_and_verified_left_only_once() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tracker_comms_udp::{EVENT_COMPLETED, EVENT_NONE, EVENT_STARTED, EVENT_STOPPED};
+
+    struct Stats(Arc<AtomicU64>);
+    impl TorrentStatsProvider for Stats {
+        fn get(&self) -> TrackerCommsStats {
+            TrackerCommsStats {
+                uploaded_bytes: 712,
+                downloaded_bytes: 451,
+                total_bytes: 400,
+                have_bytes: Some(self.0.load(Ordering::Relaxed)),
+                torrent_state: TrackerCommsStatsState::Live,
+            }
+        }
+    }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = Url::parse(&format!("udp://{}/announce", socket.local_addr().unwrap())).unwrap();
+    let (seen, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut bytes = [0; 1024];
+        loop {
+            let (_, addr) = socket.recv_from(&mut bytes).await.unwrap();
+            let mut response = bytes[8..16].to_vec();
+            match u32::from_be_bytes(bytes[8..12].try_into().unwrap()) {
+                0 => response.extend_from_slice(&42u64.to_be_bytes()),
+                1 => {
+                    let value = |i| u64::from_be_bytes(bytes[i..i + 8].try_into().unwrap());
+                    let event = u32::from_be_bytes(bytes[80..84].try_into().unwrap());
+                    seen.send((event, value(56), value(64), value(72))).unwrap();
+                    response.extend_from_slice(&5u32.to_be_bytes());
+                    response.extend_from_slice(&[0; 8]);
+                }
+                _ => panic!("unexpected tracker action"),
+            }
+            socket.send_to(&response, addr).await.unwrap();
+        }
+    });
+    let cancel = CancellationToken::new();
+    let have = Arc::new(AtomicU64::new(340));
+    let comms = Arc::new(TrackerComms::new(
+        Id20::new([0; 20]),
+        Id20::new([1; 20]),
+        Box::new(Stats(have.clone())),
+        Some(Duration::from_millis(100)),
+        watch::channel(Some(41000)).1,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        UdpTrackerClient::new(cancel.clone(), None).await.unwrap(),
+        None,
+    ));
+    let (_peers, handle) = comms
+        .start_tiers(vec![vec![url]], true, cancel.child_token())
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        assert_eq!(rx.recv().await, Some((EVENT_STARTED, 451, 60, 712)));
+        have.store(400, Ordering::Relaxed);
+        handle.completed();
+        assert_eq!(rx.recv().await, Some((EVENT_COMPLETED, 451, 0, 712)));
+        handle.completed();
+        assert_eq!(rx.recv().await, Some((EVENT_NONE, 451, 0, 712)));
+        handle.stop().await;
+        assert_eq!(rx.recv().await, Some((EVENT_STOPPED, 451, 0, 712)));
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn stop_during_unresponsive_announce_has_a_deadline() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/announce",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let comms = Arc::new(TrackerComms::new(
+        Id20::new([0; 20]),
+        Id20::new([1; 20]),
+        Box::new(()),
+        None,
+        watch::channel(Some(41000)).1,
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        UdpTrackerClient::new(cancel.clone(), None).await.unwrap(),
+        None,
+    ));
+    let (_peers, handle) = comms
+        .start_tiers(vec![vec![url]], true, cancel.child_token())
+        .unwrap();
+    let listener = &listener;
+    let read_event = |expected: &'static str| async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&buf[..n]);
+        }
+        assert!(std::str::from_utf8(&request).unwrap().contains(expected));
+        socket
+    };
+    let _started = timeout(Duration::from_secs(3), read_event("event=started"))
+        .await
+        .unwrap();
+    let _stopped = timeout(Duration::from_secs(3), async {
+        let (_, socket) = tokio::join!(handle.stop(), read_event("event=stopped"));
+        socket
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+}

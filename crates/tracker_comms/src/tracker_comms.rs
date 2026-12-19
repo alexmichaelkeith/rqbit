@@ -6,28 +6,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use anyhow::bail;
-use backon::ExponentialBuilder;
-use backon::Retryable;
-use futures::FutureExt;
 use futures::StreamExt;
-use futures::future::Either;
 use futures::stream::BoxStream;
-use futures::stream::FuturesUnordered;
-use tracing::Instrument;
 use tracing::debug;
-use tracing::debug_span;
 use tracing::trace;
-use tracing::trace_span;
 use url::Url;
 
 use crate::tracker_comms_http;
+use crate::tracker_comms_http::TrackerRequestEvent as Event;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::dns::HostResolver;
 use librqbit_core::hash_id::Id20;
+use rand::seq::SliceRandom;
+use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_ANNOUNCE_PORT: u16 = 4240;
 const PORT_CHANGE_REANNOUNCE_MIN_INTERVAL: Duration = Duration::from_secs(5);
@@ -45,7 +40,7 @@ pub struct TrackerComms {
     peer_id: Id20,
     stats: Box<dyn TorrentStatsProvider>,
     force_tracker_interval: Option<Duration>,
-    tx: Sender,
+    udp: UdpTrackerClient,
     announce_port_rx: watch::Receiver<Option<u16>>,
     reqwest_client: reqwest::Client,
     resolver: Option<Arc<dyn HostResolver>>,
@@ -66,26 +61,27 @@ pub struct TrackerCommsStats {
     pub uploaded_bytes: u64,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    /// Verified bytes on disk, independent of traffic or file selection.
+    pub have_bytes: Option<u64>,
     pub torrent_state: TrackerCommsStatsState,
 }
 
 impl TrackerCommsStats {
     pub fn get_left_to_download_bytes(&self) -> u64 {
-        let total = self.total_bytes;
-        let down = self.downloaded_bytes;
-        if total >= down {
-            return total - down;
-        }
-        0
+        self.total_bytes
+            .saturating_sub(self.have_bytes.unwrap_or(self.downloaded_bytes))
     }
 
     pub fn is_completed(&self) -> bool {
-        self.downloaded_bytes >= self.total_bytes
+        self.total_bytes != 0 && self.get_left_to_download_bytes() == 0
     }
 }
 
 pub trait TorrentStatsProvider: Send + Sync {
     fn get(&self) -> TrackerCommsStats;
+
+    /// Called before distributing peers so a private swarm can retire old connections.
+    fn on_peers(&self, _switched: bool, _peers: &[SocketAddr]) {}
 }
 
 impl TorrentStatsProvider for () {
@@ -94,20 +90,40 @@ impl TorrentStatsProvider for () {
     }
 }
 
-type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
+const STOP_DEADLINE: Duration = Duration::from_secs(2);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
-enum SupportedTracker {
-    Udp(Url),
-    Http(Url),
+pub struct TrackerHandle {
+    completed: Arc<Notify>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
-impl std::fmt::Debug for SupportedTracker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SupportedTracker::Udp(u) => std::fmt::Display::fmt(u, f),
-            SupportedTracker::Http(u) => std::fmt::Display::fmt(u, f),
+impl TrackerHandle {
+    pub fn completed(&self) {
+        self.completed.notify_one();
+    }
+
+    pub async fn stop(mut self) {
+        self.stop.cancel();
+        if tokio::time::timeout(STOP_DEADLINE, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
         }
     }
+}
+
+impl Drop for TrackerHandle {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+struct AnnounceResponse {
+    interval: AnnounceIntervals,
+    peers: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,124 +245,248 @@ impl TrackerComms {
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
             .into_iter()
-            .filter_map(|t| match t.scheme() {
-                "http" | "https" => Some(SupportedTracker::Http(t)),
-                "udp" => Some(SupportedTracker::Udp(t)),
-                _ => {
-                    debug!("unsupported tracker URL: {}", t);
-                    None
-                }
-            })
+            .filter(|t| supported(t))
             .collect::<Vec<_>>();
         if trackers.is_empty() {
-            debug!(?info_hash, "trackers list is empty");
             return None;
         }
+        let comms = Arc::new(Self::new(
+            info_hash,
+            peer_id,
+            stats,
+            force_interval,
+            announce_port_rx,
+            reqwest_client,
+            udp_client,
+            resolver,
+        ));
+        // The legacy API takes an unordered set of independent trackers.
+        let streams = trackers.into_iter().map(move |url| {
+            let comms = comms.clone();
+            async_stream::stream! {
+                let (mut peers, _handle) = comms.start_tiers(vec![vec![url]], false, CancellationToken::new()).unwrap();
+                while let Some(peer) = peers.next().await {
+                    yield peer;
+                }
+            }.boxed()
+        });
+        Some(futures::stream::select_all(streams).boxed())
+    }
 
-        tracing::trace!(?trackers);
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        info_hash: Id20,
+        peer_id: Id20,
+        stats: Box<dyn TorrentStatsProvider>,
+        force_tracker_interval: Option<Duration>,
+        announce_port_rx: watch::Receiver<Option<u16>>,
+        reqwest_client: reqwest::Client,
+        udp: UdpTrackerClient,
+        resolver: Option<Arc<dyn HostResolver>>,
+    ) -> Self {
+        Self {
+            info_hash,
+            peer_id,
+            stats,
+            force_tracker_interval,
+            announce_port_rx,
+            reqwest_client,
+            udp,
+            resolver,
+            key: rand::random(),
+        }
+    }
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketAddr>(16);
-
-        let s = async_stream::stream! {
-            use futures::StreamExt;
-            let comms = Arc::new(Self {
-                info_hash,
-                peer_id,
-                stats,
-                force_tracker_interval: force_interval,
-                tx,
-                announce_port_rx,
-                reqwest_client,
-                resolver,
-                key: rand::random(),
-            });
-            let mut futures = FuturesUnordered::new();
-            for tracker in trackers {
-                futures.push(comms.add_tracker(tracker, &udp_client))
+    /// BEP 12 tiers. BEP 27 keeps a private swarm on the successful URL until it fails.
+    pub fn start_tiers(
+        self: Arc<Self>,
+        mut tiers: Vec<Vec<Url>>,
+        private: bool,
+        stop: CancellationToken,
+    ) -> Option<(BoxStream<'static, SocketAddr>, TrackerHandle)> {
+        let mut seen = HashSet::new();
+        for tier in &mut tiers {
+            tier.retain(|url| supported(url) && seen.insert(url.clone()));
+            tier.shuffle(&mut rand::rng());
+        }
+        tiers.retain(|tier| !tier.is_empty());
+        if tiers.is_empty() {
+            return None;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let completed = Arc::new(Notify::new());
+        let initially_complete = self.stats.get().is_completed();
+        let task = tokio::spawn({
+            let completed = completed.clone();
+            let stop = stop.clone();
+            async move {
+                self.monitor(tiers, private, tx, stop, completed, initially_complete)
+                    .await;
             }
-            while !(futures.is_empty()) {
+        });
+        let stream = async_stream::stream! {
+            while let Some(peer) = rx.recv().await {
+                yield peer;
+            }
+        };
+        Some((
+            stream.boxed(),
+            TrackerHandle {
+                completed,
+                stop,
+                task,
+            },
+        ))
+    }
+
+    async fn monitor(
+        &self,
+        mut tiers: Vec<Vec<Url>>,
+        private: bool,
+        tx: tokio::sync::mpsc::Sender<SocketAddr>,
+        stop: CancellationToken,
+        completed: Arc<Notify>,
+        mut completion_sent: bool,
+    ) {
+        let mut port_rx = self.announce_port_rx.clone();
+        let mut active: Option<Url> = None;
+        let mut pending_start = None;
+        // Keep the completion future outside the cancellable monitor. If a
+        // user pauses immediately at 100%, finish this same request once.
+        let mut pending_completion = None;
+        let mut retry = Duration::from_secs(10);
+        let run = async {
+            loop {
+                let mut success = None;
+                for tier in &mut tiers {
+                    for i in 0..tier.len() {
+                        let url = &tier[i];
+                        let starting = active.as_ref() != Some(url);
+                        let event = if starting {
+                            pending_start = Some(url.clone());
+                            Some(Event::Started)
+                        } else if !completion_sent && self.stats.get().is_completed() {
+                            completion_sent = true;
+                            Some(Event::Completed)
+                        } else {
+                            None
+                        };
+                        let port = Self::announce_port_from(&mut port_rx);
+                        let sent = Instant::now();
+                        let result = if matches!(event, Some(Event::Completed)) {
+                            let target = url.clone();
+                            let request = pending_completion.insert(Box::pin(async move {
+                                self.announce(&target, event, port).await
+                            }));
+                            let result = tokio::time::timeout(REQUEST_DEADLINE, request).await;
+                            pending_completion = None;
+                            result
+                        } else {
+                            tokio::time::timeout(REQUEST_DEADLINE, self.announce(url, event, port))
+                                .await
+                        };
+                        pending_start = None;
+                        let Ok(Ok(response)) = result else {
+                            debug!(tracker = ?url.host_str(), "tracker announce failed, trying next URL");
+                            continue;
+                        };
+                        let switched = active.is_some() && starting;
+                        active = Some(url.clone());
+                        self.stats.on_peers(switched, &response.peers);
+                        // Move the winner to the front without reordering other URLs.
+                        tier[..=i].rotate_right(1);
+                        success = Some((response, sent));
+                        break;
+                    }
+                    if success.is_some() {
+                        break;
+                    }
+                }
+                let Some((response, sent)) = success else {
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(Duration::from_secs(600));
+                    continue;
+                };
+                if private {
+                    let winner = tiers
+                        .iter()
+                        .position(|tier| tier.first() == active.as_ref())
+                        .unwrap();
+                    tiers[..=winner].rotate_right(1);
+                }
+                retry = Duration::from_secs(10);
+                for peer in response.peers {
+                    if tx.send(peer).await.is_err() {
+                        return;
+                    }
+                }
+                if !completion_sent && self.stats.get().is_completed() {
+                    continue;
+                }
+                let regular = self
+                    .force_tracker_interval
+                    .unwrap_or(response.interval.regular);
                 tokio::select! {
-                    addr = rx.recv() => {
-                        if let Some(addr) = addr {
-                            yield addr;
-                        }
-                    }
-                    e = futures.next(), if !futures.is_empty() => {
-                        if let Some(Err(e)) = e {
-                            debug!("error: {e}");
-                        }
-                    }
+                    _ = completed.notified(), if !completion_sent => {}
+                    _ = Self::sleep_until_interval_or_port_change(
+                        &mut port_rx, regular, Some(sent), response.interval.minimum,
+                    ) => {}
                 }
             }
         };
-
-        Some(s.boxed())
-    }
-
-    fn add_tracker(
-        &self,
-        url: SupportedTracker,
-        client: &UdpTrackerClient,
-    ) -> Either<
-        impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
-        impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
-    > {
-        let info_hash = self.info_hash;
-        match url {
-            SupportedTracker::Udp(url) => {
-                let span = debug_span!(parent: None, "udp_tracker", tracker = %url, info_hash = ?info_hash);
-                self.task_single_tracker_monitor_udp(url, client.clone())
-                    .instrument(span)
-                    .right_future()
-            }
-            SupportedTracker::Http(url) => {
-                let span = debug_span!(
-                    parent: None,
-                    "http_tracker",
-                    tracker = %url,
-                    info_hash = ?info_hash
-                );
-                self.task_single_tracker_monitor_http(url)
-                    .instrument(span)
-                    .left_future()
-            }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {}
+            _ = tx.closed() => {}
+            _ = run => {}
         }
+        // A pause can race both the initial response and final verification.
+        let port = Self::announce_port_from(&mut port_rx);
+        let finish = async {
+            if let Some(url) = active.as_ref().or(pending_start.as_ref()) {
+                if let Some(request) = pending_completion {
+                    let _ = tokio::time::timeout(Duration::from_millis(750), request).await;
+                } else if !completion_sent && self.stats.get().is_completed() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(750),
+                        self.announce(url, Some(Event::Completed), port),
+                    )
+                    .await;
+                }
+                let _ = self.announce(url, Some(Event::Stopped), port).await;
+            }
+        };
+        let _ = tokio::time::timeout(STOP_DEADLINE, finish).await;
     }
 
-    async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
-        trace!(url=%tracker_url, "starting monitor");
-        let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
-        let mut announce_port_rx = self.announce_port_rx.clone();
-        let mut last_announce_at = None;
-
-        loop {
-            let interval = (|| {
-                last_announce_at = Some(Instant::now());
-                let port = Self::announce_port_from(&mut announce_port_rx);
-                self.tracker_one_request_http(&tracker_url, event, port)
-            })
-            .retry(
-                ExponentialBuilder::new()
-                    .without_max_times()
-                    .with_jitter()
-                    .with_factor(2.)
-                    .with_min_delay(Duration::from_secs(10))
-                    .with_max_delay(Duration::from_secs(600)),
-            )
-            .notify(|err, retry_in| debug!(?retry_in, "error calling tracker: {err:#}"))
-            .await
-            .context("this shouldn't fail")?;
-
-            event = None;
-            let regular = self.force_tracker_interval.unwrap_or(interval.regular);
-            debug!("sleeping for {:?} after calling tracker", regular);
-            Self::sleep_until_interval_or_port_change(
-                &mut announce_port_rx,
-                regular,
-                last_announce_at,
-                interval.minimum,
-            )
-            .await;
+    async fn announce(
+        &self,
+        url: &Url,
+        event: Option<Event>,
+        port: u16,
+    ) -> anyhow::Result<AnnounceResponse> {
+        if url.scheme() != "udp" {
+            return self.tracker_one_request_http(url, event, port).await;
+        }
+        let addrs = udp_tracker_to_socket_addrs(
+            url.host().context("missing host")?,
+            url.port().context("missing port")?,
+            self.resolver.as_deref(),
+        )
+        .await?;
+        let request = |addr| self.tracker_one_request_udp(addr, event, port);
+        match addrs {
+            UdpTrackerResolveResult::One(addr) => request(addr).await,
+            UdpTrackerResolveResult::Two(v4, v6) => {
+                let (a, b) = tokio::join!(request(v4.into()), request(v6.into()));
+                match (a, b) {
+                    (Ok(mut a), Ok(b)) => {
+                        a.peers.extend(b.peers);
+                        Ok(a)
+                    }
+                    (a, b) => a.or(b),
+                }
+            }
         }
     }
 
@@ -355,7 +495,7 @@ impl TrackerComms {
         tracker_url: &Url,
         event: Option<tracker_comms_http::TrackerRequestEvent>,
         announce_port: u16,
-    ) -> anyhow::Result<AnnounceIntervals> {
+    ) -> anyhow::Result<AnnounceResponse> {
         let stats = self.stats.get();
         let request = tracker_comms_http::TrackerRequest {
             info_hash: &self.info_hash,
@@ -406,105 +546,29 @@ impl TrackerComms {
             })?
             .0;
 
-        for peer in response.iter_peers() {
-            self.tx.send(peer).await?;
-        }
-        Ok(AnnounceIntervals {
-            // Preserve upstream's existing regular-announce interval choice.
-            regular: Duration::from_secs(response.min_interval.unwrap_or(response.interval)),
-            minimum: Duration::from_secs(response.min_interval.unwrap_or(0)),
+        Ok(AnnounceResponse {
+            peers: response.iter_peers().collect(),
+            interval: AnnounceIntervals {
+                regular: Duration::from_secs(
+                    response
+                        .interval
+                        .max(response.min_interval.unwrap_or(0))
+                        .max(5),
+                ),
+                minimum: Duration::from_secs(response.min_interval.unwrap_or(0)),
+            },
         })
-    }
-
-    async fn task_single_tracker_monitor_udp(
-        &self,
-        url: Url,
-        client: UdpTrackerClient,
-    ) -> anyhow::Result<()> {
-        if url.scheme() != "udp" {
-            bail!("expected UDP scheme in {}", url);
-        }
-        let (host, port) = (
-            url.host().context("missing host")?,
-            url.port().context("missing port")?,
-        );
-
-        let mut sleep_interval: Option<Duration> = None;
-        let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
-        let mut announce_port_rx = self.announce_port_rx.clone();
-        let mut last_announce_at = None;
-        loop {
-            if let Some(i) = sleep_interval {
-                trace!(interval=?sleep_interval, "sleeping");
-                Self::sleep_until_interval_or_port_change(
-                    &mut announce_port_rx,
-                    i,
-                    last_announce_at,
-                    PORT_CHANGE_REANNOUNCE_MIN_INTERVAL,
-                )
-                .await;
-            }
-
-            // This should retry forever until the addrs are resolved.
-            let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port, self.resolver.as_deref())
-                    .instrument(trace_span!("resolve", ?host))
-                    .await
-                    .or_else(|err| prev_addrs.ok_or(err))
-            })
-            .retry(
-                ExponentialBuilder::new()
-                    .without_max_times()
-                    .with_max_delay(Duration::from_secs(60))
-                    .with_jitter(),
-            )
-            .notify(|err, retry| debug!(retry_in=?retry, "error resolving tracker: {err:#}"))
-            .await
-            .context("this shouldn't happen: failed resolving tracker addrs")?;
-
-            prev_addrs = Some(addrs);
-
-            last_announce_at = Some(Instant::now());
-            let port = Self::announce_port_from(&mut announce_port_rx);
-            match addrs {
-                UdpTrackerResolveResult::One(addr) => {
-                    match self
-                        .tracker_one_request_udp(addr, &client, port)
-                        .instrument(trace_span!("udp request", ?addr))
-                        .await
-                    {
-                        Ok(sleep) => sleep_interval = Some(sleep),
-                        Err(_) => {
-                            sleep_interval = Some(sleep_interval.unwrap_or(Duration::from_secs(60)))
-                        }
-                    }
-                }
-                UdpTrackerResolveResult::Two(v4, v6) => {
-                    let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(v4.into(), &client, port)
-                            .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(v6.into(), &client, port)
-                            .instrument(trace_span!("udp request", addr=?v6))
-                    );
-                    sleep_interval = Some(
-                        r4.or(r6)
-                            .ok()
-                            .or(sleep_interval)
-                            .unwrap_or(Duration::from_secs(60)),
-                    )
-                }
-            }
-        }
     }
 
     async fn tracker_one_request_udp(
         &self,
         addr: SocketAddr,
-        client: &UdpTrackerClient,
+        event: Option<Event>,
         announce_port: u16,
-    ) -> anyhow::Result<Duration> {
-        use tracker_comms_udp::*;
-
+    ) -> anyhow::Result<AnnounceResponse> {
+        use tracker_comms_udp::{
+            AnnounceFields, EVENT_COMPLETED, EVENT_NONE, EVENT_STARTED, EVENT_STOPPED,
+        };
         let stats = self.stats.get();
         let request = AnnounceFields {
             info_hash: self.info_hash,
@@ -512,39 +576,28 @@ impl TrackerComms {
             downloaded: stats.downloaded_bytes,
             left: stats.get_left_to_download_bytes(),
             uploaded: stats.uploaded_bytes,
-            event: match stats.torrent_state {
-                TrackerCommsStatsState::None => EVENT_NONE,
-                TrackerCommsStatsState::Initializing => EVENT_STARTED,
-                TrackerCommsStatsState::Paused => EVENT_STOPPED,
-                TrackerCommsStatsState::Live => {
-                    if stats.is_completed() {
-                        EVENT_COMPLETED
-                    } else {
-                        EVENT_STARTED
-                    }
-                }
+            event: match event {
+                None => EVENT_NONE,
+                Some(Event::Started) => EVENT_STARTED,
+                Some(Event::Completed) => EVENT_COMPLETED,
+                Some(Event::Stopped) => EVENT_STOPPED,
             },
             key: self.key,
             port: announce_port,
         };
-
-        debug!(?addr, port = announce_port, "announcing to UDP tracker");
-        match client.announce(addr, request).await {
-            Ok(response) => {
-                trace!(len = response.addrs.len(), "received announce response");
-                for addr in response.addrs {
-                    self.tx.send(addr).await.context("rx closed")?;
-                }
-                let sleep = response.interval.max(5);
-                let sleep = Duration::from_secs(sleep as u64);
-                Ok(sleep)
-            }
-            Err(e) => {
-                debug!(?addr, "error reading announce response: {e:#}");
-                Err(e)
-            }
-        }
+        let response = self.udp.announce(addr, request).await?;
+        Ok(AnnounceResponse {
+            peers: response.addrs,
+            interval: AnnounceIntervals {
+                regular: Duration::from_secs(response.interval.max(5) as u64),
+                minimum: PORT_CHANGE_REANNOUNCE_MIN_INTERVAL,
+            },
+        })
     }
+}
+
+fn supported(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "udp")
 }
 
 #[cfg(test)]

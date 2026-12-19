@@ -604,7 +604,7 @@ pub(crate) struct CheckedIncomingConnection {
 struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
-    trackers: Vec<url::Url>,
+    tiers: Vec<Vec<url::Url>>,
     name: Option<String>,
 }
 
@@ -1156,11 +1156,13 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        for torrent in torrents {
-            if let Err(e) = torrent.pause() {
+        // Keep the UDP tracker socket alive through the bounded stop round.
+        futures::future::join_all(torrents.iter().map(|torrent| async {
+            if let Err(e) = torrent.pause().await {
                 debug!("error pausing torrent: {e:#}");
             }
-        }
+        }))
+        .await;
         self.cancellation_token.cancel();
         // this sucks, but hopefully will be enough
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1201,10 +1203,11 @@ impl Session {
 
                     InternalAddResult {
                         info_hash,
-                        trackers: magnet
+                        tiers: magnet
                             .trackers
                             .into_iter()
                             .filter_map(|t| url::Url::parse(&t).ok())
+                            .map(|url| vec![url])
                             .collect(),
                         metadata: None,
                         name: magnet.name,
@@ -1228,20 +1231,29 @@ impl Session {
                         }
                     };
 
-                    let mut trackers = torrent
-                        .meta
-                        .iter_announce()
-                        .unique()
-                        .filter_map(|tracker| match std::str::from_utf8(tracker.as_ref()) {
-                            Ok(url) => Some(url.to_owned()),
-                            Err(_) => {
-                                warn!("cannot parse tracker url as utf-8, ignoring");
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(custom_trackers) = opts.trackers.clone() {
-                        trackers.extend(custom_trackers);
+                    let parse = |tracker: &ByteBufOwned| {
+                        url::Url::parse(std::str::from_utf8(tracker.as_ref()).ok()?).ok()
+                    };
+                    let mut tiers: Vec<Vec<_>> =
+                        if torrent.meta.announce_list.iter().flatten().next().is_some() {
+                            torrent
+                                .meta
+                                .announce_list
+                                .iter()
+                                .map(|tier| tier.iter().filter_map(parse).collect())
+                                .collect()
+                        } else {
+                            vec![torrent.meta.announce.iter().filter_map(parse).collect()]
+                        };
+                    if !torrent.meta.info.data.private
+                        && let Some(custom) = &opts.trackers
+                    {
+                        tiers.push(
+                            custom
+                                .iter()
+                                .filter_map(|t| url::Url::parse(t).ok())
+                                .collect(),
+                        );
                     }
 
                     InternalAddResult {
@@ -1251,10 +1263,7 @@ impl Session {
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
-                        trackers: trackers
-                            .iter()
-                            .filter_map(|t| url::Url::parse(t).ok())
-                            .collect(),
+                        tiers,
                         name: None,
                     }
                 }
@@ -1317,56 +1326,48 @@ impl Session {
         let InternalAddResult {
             info_hash,
             metadata,
-            trackers,
+            tiers,
             name,
         } = add_res;
-
-        let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
-
-        let make_peer_rx = || {
-            self.make_peer_rx(
-                info_hash,
-                trackers.clone(),
-                !opts.paused && !opts.list_only,
-                opts.force_tracker_interval,
-                opts.initial_peers.clone().unwrap_or_default(),
-                private,
-            )
-        };
-
+        let trackers = tiers.iter().flatten().cloned().collect_vec();
         let mut seen_peers = Vec::new();
-
-        let (metadata, peer_rx) = {
-            match metadata {
-                Some(metadata) => {
-                    let mut peer_rx = None;
-                    if !opts.paused && !opts.list_only {
-                        peer_rx = make_peer_rx();
-                    }
-                    (metadata, peer_rx)
-                }
-                None => {
-                    let peer_rx = make_peer_rx().context(
+        let metadata = match metadata {
+            Some(metadata) => metadata,
+            None => {
+                let peer_rx = self
+                    .make_peer_rx(
+                        info_hash,
+                        if opts.disable_trackers {
+                            Vec::new()
+                        } else {
+                            trackers.clone()
+                        },
+                        false,
+                        opts.force_tracker_interval,
+                        opts.initial_peers.clone().unwrap_or_default(),
+                        opts.disable_trackers,
+                    )
+                    .context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
-                    let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
-                        .await?;
-
-                    // Add back seen_peers into the peer stream, as we consumed some peers
-                    // while resolving the magnet.
-                    seen_peers = resolved_magnet.seen_peers.clone();
-                    let peer_rx = Some(
-                        merge_streams(
-                            resolved_magnet.peer_rx,
-                            futures::stream::iter(resolved_magnet.seen_peers),
-                        )
-                        .boxed(),
-                    );
-                    (resolved_magnet.metadata, peer_rx)
+                let resolved = self
+                    .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                    .await?;
+                // Never retain discovery streams or untrusted peers after learning private=1.
+                if !resolved.metadata.info.info().private {
+                    seen_peers = resolved.seen_peers;
                 }
+                resolved.metadata
             }
         };
+        let private = metadata.info.info().private;
+        if private {
+            opts.initial_peers = None;
+        } else if !opts.list_only {
+            opts.initial_peers
+                .get_or_insert_default()
+                .extend(seen_peers.iter().copied());
+        }
 
         trace!("Torrent metadata: {:#?}", &metadata.info.info());
 
@@ -1437,11 +1438,14 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
+                tracker_tiers: tiers,
+                transfers: Default::default(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
+                    disable_trackers: opts.disable_trackers,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
@@ -1492,7 +1496,7 @@ impl Session {
         let _e = managed_torrent.shared.span.clone().entered();
 
         managed_torrent
-            .start(peer_rx, opts.paused)
+            .start(opts.paused)
             .context("error starting torrent")?;
 
         if let Some(name) = metadata.info.name() {
@@ -1539,7 +1543,7 @@ impl Session {
             .remove(&id)
             .with_context(|| format!("torrent with id {id} did not exist"))?;
 
-        if let Err(e) = removed.pause() {
+        if let Err(e) = removed.pause().await {
             debug!("error pausing torrent before deletion: {e:#}")
         }
 
@@ -1608,28 +1612,22 @@ impl Session {
         t: &Arc<ManagedTorrent>,
         announce: bool,
     ) -> Option<PeerStream> {
-        let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
+        // Private torrents have a single tracker monitor, owned by the live state.
+        if t.with_metadata(|m| m.info.info().private).unwrap_or(true) {
+            return None;
+        }
         self.make_peer_rx(
             t.info_hash(),
             t.shared().trackers.iter().cloned().collect(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
-            is_private,
+            t.shared().options.disable_trackers,
         )
     }
 
-    // Get a peer stream from both DHT and trackers.
-    fn make_peer_rx(
-        self: &Arc<Self>,
-        info_hash: Id20,
-        mut trackers: Vec<url::Url>,
-        announce: bool,
-        force_tracker_interval: Option<Duration>,
-        initial_peers: Vec<SocketAddr>,
-        is_private: bool,
-    ) -> Option<PeerStream> {
-        let discovery_rx = if is_private || (self.dht.is_none() && self.lsd.is_none()) {
+    fn discovery(&self, info_hash: Id20, announce: bool) -> Option<PeerStream> {
+        if self.dht.is_none() && self.lsd.is_none() {
             None
         } else {
             let dht = self.dht.clone();
@@ -1647,31 +1645,62 @@ impl Session {
                 // Metadata-only lookups must never start announcing on updates.
                 make_stream(None)
             })
-        };
-
-        if self.disable_trackers {
-            trackers.clear();
         }
+    }
 
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
+    pub(crate) fn live_peers(&self, live: &Arc<TorrentStateLive>) -> Option<PeerStream> {
+        let shared = &live.shared;
+        let private = live.info().info().private;
+        let other = if private {
+            None
+        } else {
+            merge_two_optional_streams(
+                self.discovery(shared.info_hash, true),
+                Some(futures::stream::iter(shared.options.initial_peers.clone())),
+            )
+        };
+        if self.disable_trackers || shared.options.disable_trackers {
+            return other;
+        }
+        let mut tiers = shared.tracker_tiers.clone();
+        if !private {
+            tiers.extend(self.trackers.iter().cloned().map(|url| vec![url]));
+        }
+        let comms = Arc::new(TrackerComms::new(
+            shared.info_hash,
+            self.peer_id,
+            live.tracker_stats(),
+            shared.options.force_tracker_interval,
+            self.announce_port_tx.subscribe(),
+            self.reqwest_client.clone(),
+            self.udp_tracker_client.clone(),
+            self.resolver.clone(),
+        ));
+        let trackers = live.start_trackers(comms, tiers, private);
+        merge_two_optional_streams(other, trackers)
+    }
+
+    // Get a peer stream from both DHT and trackers.
+    fn make_peer_rx(
+        self: &Arc<Self>,
+        info_hash: Id20,
+        mut trackers: Vec<url::Url>,
+        announce: bool,
+        force_tracker_interval: Option<Duration>,
+        initial_peers: Vec<SocketAddr>,
+        disable_trackers: bool,
+    ) -> Option<PeerStream> {
+        let discovery_rx = self.discovery(info_hash, announce);
+        if self.disable_trackers || disable_trackers {
+            trackers.clear();
+        } else {
             trackers.extend(self.trackers.iter().cloned());
         }
-
-        let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
-            session: self.clone(),
-        };
         let tracker_rx = TrackerComms::start_with_options(
             info_hash,
             self.peer_id,
             trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
+            Box::new(()),
             force_tracker_interval,
             self.announce_port_tx.subscribe(),
             self.reqwest_client.clone(),
@@ -1699,14 +1728,13 @@ impl Session {
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        handle.pause()?;
+        handle.pause().await?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
-        handle.start(peer_rx, false)?;
+        handle.start(false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
@@ -1764,6 +1792,8 @@ impl Session {
                 rx,
                 seen,
             } => {
+                // Discard pre-metadata discovery before starting any managed sources.
+                drop(rx);
                 trace!(?info, "received result from DHT");
                 let info = info.validate()?;
                 Ok(ResolveMagnetResult {
@@ -1772,7 +1802,6 @@ impl Session {
                         torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
                         info_bytes.0,
                     )?,
-                    peer_rx: rx,
                     seen_peers: {
                         let seen = seen.into_iter().collect_vec();
                         for peer in &seen {
@@ -1832,7 +1861,6 @@ impl Session {
 
 pub(crate) struct ResolveMagnetResult {
     pub metadata: TorrentMetadata,
-    pub peer_rx: PeerStream,
     pub seen_peers: Vec<SocketAddr>,
 }
 
@@ -1866,48 +1894,6 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
             warn!("error removing {dir:?}: {e:#}");
         } else {
             debug!("removed {dir:?}")
-        }
-    }
-}
-
-// Ad adapter for converting stats into the format that tracker_comms accepts.
-struct PeerRxTorrentInfo {
-    info_hash: Id20,
-    session: Arc<Session>,
-}
-
-impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
-    fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
-            for (_, mt) in torrents {
-                if mt.info_hash() == self.info_hash {
-                    return Some(mt.clone());
-                }
-            }
-            None
-        });
-        let mt = match mt {
-            Some(mt) => mt,
-            None => {
-                trace!(info_hash=?self.info_hash, "can't find torrent in the session, using default stats");
-                return Default::default();
-            }
-        };
-        let stats = mt.stats();
-
-        use crate::torrent_state::stats::TorrentStatsState as TS;
-        use tracker_comms::TrackerCommsStatsState as S;
-
-        tracker_comms::TrackerCommsStats {
-            downloaded_bytes: stats.progress_bytes,
-            total_bytes: stats.total_bytes,
-            uploaded_bytes: stats.uploaded_bytes,
-            torrent_state: match stats.state {
-                TS::Initializing { .. } => S::Initializing,
-                TS::Live => S::Live,
-                TS::Paused => S::Paused,
-                TS::Error => S::None,
-            },
         }
     }
 }
