@@ -532,6 +532,16 @@ impl Handshake {
         Ok((h, LEN))
     }
 
+    /// BEP 52 allows an initiator using a hybrid torrent's legacy swarm
+    /// identity to accept its truncated v2 identity in the response.
+    pub fn offer_v2_upgrade(&mut self) {
+        self.reserved |= 0x10;
+    }
+
+    pub fn supports_v2_upgrade(&self) -> bool {
+        self.reserved & 0x10 != 0
+    }
+
     pub fn supports_extended(&self) -> bool {
         self.reserved.to_be_bytes()[5] & 0x10 > 0
     }

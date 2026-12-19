@@ -1736,3 +1736,84 @@ async fn replace_tracker_tiers_keeps_live_peer_state_and_restores_public_overrid
     b.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_hybrid_upgrades_only_with_consent_and_matching_identity() -> anyhow::Result<()> {
+    use librqbit_core::Id20;
+    use peer_binary_protocol::Handshake;
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    super::test_util::setup_test_logging();
+    let mut bytes = metainfo("http://127.0.0.1:1");
+    let key = b"7:privatei1e";
+    let pos = bytes.windows(key.len()).position(|v| v == key).unwrap();
+    bytes.drain(pos..pos + key.len());
+    let dir = tempfile::tempdir()?;
+    let mock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            encryption: crate::EncryptionPolicy::Off,
+            listen: Some(ListenerOptions {
+                mode: crate::ListenerMode::TcpOnly,
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    let t = session
+        .add_torrent(
+            AddTorrent::from_bytes(bytes),
+            Some(AddTorrentOptions {
+                initial_peers: Some(vec![mock.local_addr()?]),
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("hybrid")?;
+    t.wait_until_initialized().await?;
+    let legacy = t.info_hash();
+    let v2 = t
+        .with_metadata(|m| m.v2_info_hash())?
+        .context("v2")?
+        .truncate_for_dht();
+    assert_ne!(v2, legacy);
+    let mut data = [0; 68];
+    let (mut conn, _) = timeout(Duration::from_secs(5), mock.accept()).await??;
+    timeout(Duration::from_secs(4), conn.read_exact(&mut data)).await??;
+    let (offer, _) = Handshake::deserialize(&data)?;
+    assert_eq!(offer.info_hash, legacy);
+    assert_eq!(data[27] & 0x10, 0x10);
+    assert!(offer.supports_v2_upgrade());
+    assert_eq!(
+        Handshake::new(v2, Id20::new([42; 20])).serialize_unchecked_len(&mut data),
+        68
+    );
+    conn.write_all(&data).await?;
+    // A valid upgrade reaches the peer-message phase.
+    let mut header = [0; 6];
+    timeout(Duration::from_secs(4), conn.read_exact(&mut header)).await??;
+    assert_eq!(header[4..], [20, 0]);
+
+    for (idx, (request, offer, expected)) in
+        [(legacy, false, legacy), (legacy, true, v2), (v2, false, v2)]
+            .into_iter()
+            .enumerate()
+    {
+        let mut socket = TcpStream::connect(session.listen_addr().unwrap()).await?;
+        let mut handshake = Handshake::new(request, Id20::new([idx as u8 + 11; 20]));
+        if offer {
+            handshake.offer_v2_upgrade();
+        }
+        assert_eq!(handshake.serialize_unchecked_len(&mut data), 68);
+        socket.write_all(&data).await?;
+        timeout(Duration::from_secs(4), socket.read_exact(&mut data)).await??;
+        let (response, _) = Handshake::deserialize(&data)?;
+        assert_eq!(response.info_hash, expected);
+    }
+    session.stop().await;
+    Ok(())
+}

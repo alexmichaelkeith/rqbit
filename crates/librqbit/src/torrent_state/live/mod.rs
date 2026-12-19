@@ -1202,6 +1202,16 @@ struct PeerHandler {
 }
 
 impl PeerConnectionHandler for &'_ PeerHandler {
+    fn hybrid_v2_hash(&self) -> Option<Id20> {
+        self.state
+            .metadata
+            .info
+            .v2
+            .as_ref()
+            .filter(|v| v.hybrid)
+            .map(|v| v.info_hash.truncate_for_dht())
+    }
+
     fn on_connected(&self, connection_time: Duration) {
         self.counters
             .outgoing_connections

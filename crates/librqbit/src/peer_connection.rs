@@ -34,6 +34,10 @@ use crate::{
 };
 
 pub trait PeerConnectionHandler {
+    /// Only a validated hybrid can upgrade an established swarm identity.
+    fn hybrid_v2_hash(&self) -> Option<Id20> {
+        None
+    }
     fn on_connected(&self, _connection_time: Duration) {}
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
@@ -188,7 +192,12 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         );
 
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let my_handshake = Handshake::new(self.info_hash, self.peer_id);
+        let reply_hash = if incoming.handshake.supports_v2_upgrade() {
+            self.handler.hybrid_v2_hash().unwrap_or(self.info_hash)
+        } else {
+            self.info_hash
+        };
+        let my_handshake = Handshake::new(reply_hash, self.peer_id);
         let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
         with_timeout(
             "writing handshake",
@@ -245,7 +254,14 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
         let (kind, read, write) = connect().await?;
         let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-        let handshake = Handshake::new(self.info_hash, self.peer_id);
+        let mut handshake = Handshake::new(self.info_hash, self.peer_id);
+        let upgrade = self
+            .handler
+            .hybrid_v2_hash()
+            .filter(|hash| *hash != self.info_hash);
+        if upgrade.is_some() {
+            handshake.offer_v2_upgrade();
+        }
         let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
         let policy = self.connector.encryption;
         let (ckind, mut read, mut write, send_handshake) = if policy == crate::EncryptionPolicy::Off
@@ -297,7 +313,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 decoded_id=?try_decode_peer_id(h.peer_id),
                 "connected",
             );
-            if h.info_hash != self.info_hash {
+            if h.info_hash != self.info_hash && Some(h.info_hash) != upgrade {
                 return Err(Error::WrongInfoHash);
             }
 
