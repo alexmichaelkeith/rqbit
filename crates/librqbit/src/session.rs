@@ -175,6 +175,7 @@ impl SessionDatabase {
 }
 
 pub struct Session {
+    pub(crate) seed_rules: parking_lot::RwLock<crate::SeedRules>,
     pub(crate) activity: crate::torrent_state::activity::ActivityQueue,
     // Core state and services
     pub(crate) db: RwLock<SessionDatabase>,
@@ -439,6 +440,8 @@ pub struct AddTorrentOptions {
     /// Pause when any configured limit is reached. All disabled by default.
     #[serde(default)]
     pub seed_limits: crate::SeedLimits,
+    #[serde(default)]
+    pub labels: crate::TorrentLabels,
 
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
@@ -573,6 +576,8 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    /// Optional share limits by category or exact tracker host.
+    pub seed_rules: crate::SeedRules,
     /// Queue downloads and seeds separately. Unlimited by default.
     pub activity_limits: crate::ActivityLimits,
     /// Peer wire protocol policy for inbound and outbound TCP and uTP.
@@ -652,6 +657,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             activity_limits: Default::default(),
+            seed_rules: Default::default(),
             encryption: Default::default(),
             web_seed_origins: Vec::new(),
             dht: Some(DhtSessionConfig::default()),
@@ -753,6 +759,7 @@ impl Session {
         mut opts: SessionOptions,
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         async move {
+            let seed_rules = std::mem::take(&mut opts.seed_rules).normalized()?;
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -1001,6 +1008,7 @@ impl Session {
             let (announce_port_tx, _) = watch::channel(initial_announce_port);
 
             let session = Arc::new(Self {
+                seed_rules: parking_lot::RwLock::new(seed_rules),
                 activity: crate::torrent_state::activity::ActivityQueue::new(opts.activity_limits),
                 persistence,
                 bitv_factory,
@@ -1585,6 +1593,7 @@ impl Session {
             }
         };
         opts.seed_limits.validate()?;
+        let labels = opts.labels.normalized()?;
         if !opts.renamed_files.is_empty() {
             relocate::validate_renames(&metadata, &opts.renamed_files)?;
         }
@@ -1729,6 +1738,7 @@ impl Session {
                     opts.peer_limit.or(self.peer_limit).unwrap_or(128),
                 ),
                 ratelimits: Limits::new(opts.ratelimits),
+                labels: parking_lot::RwLock::new(labels),
                 seeding: parking_lot::Mutex::new(crate::torrent_state::live::seeding::Clock::new(
                     opts.initial_seed_time_ms,
                     opts.seed_limits,
@@ -1779,6 +1789,7 @@ impl Session {
                 metadata: ArcSwapOption::new(Some(metadata.clone())),
             });
 
+            self.apply_seed_rules(&handle);
             g.add_torrent(handle.clone(), id);
             (handle, metadata)
         };

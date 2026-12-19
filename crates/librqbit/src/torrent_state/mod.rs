@@ -298,6 +298,7 @@ pub struct ManagedTorrentShared {
     pub(crate) tracker_override: parking_lot::RwLock<Option<Vec<Vec<url::Url>>>>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
+    pub(crate) labels: parking_lot::RwLock<crate::TorrentLabels>,
     pub(crate) seeding: parking_lot::Mutex<live::seeding::Clock>,
     pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
     pub(crate) verified_resume:
@@ -798,6 +799,7 @@ impl ManagedTorrent {
             uploaded_bytes: 0,
             all_time: self.transfer_totals(),
             seeding: self.seed_stats(),
+            labels: self.labels(),
             trackers: self
                 .shared
                 .tracker_reports

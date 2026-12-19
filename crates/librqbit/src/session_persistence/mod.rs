@@ -45,6 +45,8 @@ pub struct SerializedTorrent {
     seed_time_ms: u64,
     #[serde(default)]
     seed_limits: crate::SeedLimits,
+    #[serde(default)]
+    labels: crate::TorrentLabels,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clean: Option<resume::CleanResume>,
 }
@@ -85,6 +87,7 @@ impl SerializedTorrent {
             initial_transfer_totals: self.totals,
             initial_seed_time_ms: self.seed_time_ms,
             seed_limits: self.seed_limits,
+            labels: self.labels,
             output_folder: Some(output_folder.to_str().context("broken path")?.to_owned()),
             only_files: self.only_files,
             overwrite: true,

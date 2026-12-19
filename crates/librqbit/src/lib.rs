@@ -121,7 +121,9 @@ pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PieceSnapshot, PieceState,
     TorrentMetadata, TorrentStats, TorrentStatsState, TransferTotals,
 };
+mod seed_rules;
 mod tracker_edits;
+pub use seed_rules::{SeedRuleError, SeedRules, TorrentLabels};
 pub use tracker_comms::{ScrapeError, TrackerCounts, TrackerStatus};
 pub use tracker_edits::TrackerEditError;
 pub use type_aliases::FileInfos;

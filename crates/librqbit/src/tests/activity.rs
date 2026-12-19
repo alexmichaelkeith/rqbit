@@ -422,3 +422,114 @@ async fn session_transfer_totals_keep_removed_payload_across_restarts() -> anyho
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_rules_persist_labels_but_recompute_inherited_limits() -> anyhow::Result<()> {
+    use crate::{SeedLimits, SeedRules, TorrentLabels};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let ratio = |value| SeedLimits {
+        max_ratio: Some(value),
+        ..Default::default()
+    };
+    let rules = |value| SeedRules {
+        categories: [("Series".into(), ratio(value))].into(),
+        trackers: [("127.0.0.1".into(), ratio(3.0))].into(),
+    };
+    let open = |value| {
+        Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                seed_rules: rules(value),
+                disable_trackers: true,
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open(2.0).await?;
+    let t = add(&session, "rule").await?;
+    assert_eq!(t.seed_limits(), ratio(3.0));
+    session
+        .update_labels(
+            &t,
+            TorrentLabels {
+                category: Some(" Series ".into()),
+                tags: [" Archive".into(), "Archive".into()].into(),
+            },
+        )
+        .await?;
+    assert_eq!(t.seed_limits(), ratio(2.0));
+    assert_eq!(t.labels().tags.len(), 1);
+    assert!(
+        session
+            .update_labels(
+                &t,
+                TorrentLabels {
+                    category: Some("a\nb".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(session.set_seed_rules(rules(f64::NAN)).is_err());
+    assert_eq!(t.seed_limits(), ratio(2.0));
+    session.update_seed_limits(&t, ratio(4.0)).await?;
+    session.set_seed_rules(rules(1.5))?;
+    assert_eq!(t.seed_limits(), ratio(4.0));
+    session.update_seed_limits(&t, Default::default()).await?;
+    assert_eq!(t.seed_limits(), ratio(1.5));
+    let id = t.id();
+    session.stop().await;
+    drop((session, t));
+    let session = open(1.2).await?;
+    let t = session.get(id.into()).context("labels")?;
+    t.wait_until_initialized().await?;
+    assert_eq!(t.labels().category.as_deref(), Some("Series"));
+    assert!(t.labels().tags.contains("Archive"));
+    assert_eq!(t.configured_seed_limits(), SeedLimits::default());
+    assert_eq!(t.seed_limits(), ratio(1.2));
+    session.set_seed_rules(Default::default())?;
+    assert_eq!(t.seed_limits(), SeedLimits::default());
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_rules_refresh_live_deadline_and_do_not_unpause() -> anyhow::Result<()> {
+    use crate::{SeedLimit, SeedLimits, SeedRules};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("seed"), b"abc")?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let t = add(&session, "seed").await?;
+    until(|| t.seed_stats().active).await;
+    session.set_seed_rules(SeedRules {
+        trackers: [(
+            "127.0.0.1".into(),
+            SeedLimits {
+                max_seconds: std::num::NonZeroU64::new(1),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    })?;
+    until(|| t.is_paused()).await;
+    assert_eq!(t.seed_stats().paused_by, Some(SeedLimit::Time));
+    session.set_seed_rules(Default::default())?;
+    assert!(t.is_paused());
+    session.stop().await;
+    Ok(())
+}

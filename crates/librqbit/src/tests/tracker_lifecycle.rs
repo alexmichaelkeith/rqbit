@@ -718,6 +718,51 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
             .as_u16(),
         422
     );
+    let rule_url = format!("{}/seed_rules", url.rsplit_once('/').unwrap().0);
+    let labels_url = format!("{url}/labels");
+    let labels = serde_json::json!({"category":"Series","tags":["HD","TV"]});
+    let policy = serde_json::json!({"categories":{"Series":{"max_seconds":120}}});
+    for (path, input) in [(&labels_url, labels.clone()), (&rule_url, policy)] {
+        let output = client
+            .post(path)
+            .json(&input)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(
+            client
+                .get(path)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?,
+            output
+        );
+    }
+    assert_eq!(serde_json::to_value(t.stats().labels)?, labels);
+    assert_eq!(t.seed_limits().max_ratio, Some(2.0));
+    client
+        .post(&seed)
+        .json(&serde_json::json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(t.seed_limits().max_seconds.unwrap().get(), 120);
+    let invalid = serde_json::json!({"trackers":{"https://127.0.0.1/path":{"max_ratio":1.0}}});
+    assert_eq!(
+        client
+            .post(&rule_url)
+            .json(&invalid)
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        422
+    );
+    assert_eq!(t.seed_limits().max_seconds.unwrap().get(), 120);
     let move_url = format!("{url}/move");
     assert_eq!(
         client

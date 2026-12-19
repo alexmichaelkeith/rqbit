@@ -31,6 +31,9 @@ struct TorrentsTableRecord {
     downloaded_bytes: i64,
     seed_time_ms: i64,
     seed_limits: String,
+    labels: String,
+    tracker_override: Option<String>,
+    file_priorities: Option<String>,
     renamed_files: String,
 }
 
@@ -50,8 +53,19 @@ impl TorrentsTableRecord {
                     .map(|v| v.into_iter().map(|v| v as usize).collect()),
                 is_paused: self.is_paused,
                 clean: None,
-                tracker_override: None,
-                file_priorities: None,
+                tracker_override: self
+                    .tracker_override
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .ok()?,
+                file_priorities: self
+                    .file_priorities
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .ok()?,
+                labels: serde_json::from_str(&self.labels).ok()?,
                 seed_time_ms: self.seed_time_ms.try_into().ok()?,
                 seed_limits: serde_json::from_str(&self.seed_limits).ok()?,
                 totals: crate::TransferTotals {
@@ -115,6 +129,9 @@ impl PostgresSessionStorage {
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS renamed_files TEXT NOT NULL DEFAULT '{}'"
         );
         exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS final_output TEXT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS labels TEXT NOT NULL DEFAULT '{}'");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS tracker_override TEXT");
+        exec!("ALTER TABLE torrents ADD COLUMN IF NOT EXISTS file_priorities TEXT");
         exec!(
             "CREATE TABLE IF NOT EXISTS rqbit_session_totals (
                 singleton BOOLEAN PRIMARY KEY CHECK(singleton),
@@ -187,8 +204,15 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
         let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits, renamed_files, final_output)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        let tracker_override = torrent
+            .shared
+            .tracker_override
+            .read()
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits, renamed_files, final_output, labels, tracker_override, file_priorities)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -218,13 +242,16 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.transfer_totals().uploaded_bytes)?)
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
-            .bind(serde_json::to_string(&torrent.seed_limits())?)
+            .bind(serde_json::to_string(&torrent.configured_seed_limits())?)
             .bind(renamed_files)
             .bind(
                 torrent
                     .pending_output_folder()
                     .map(|p| p.to_string_lossy().into_owned()),
             )
+            .bind(serde_json::to_string(&torrent.labels())?)
+            .bind(tracker_override)
+            .bind(serde_json::to_string(&torrent.file_priorities())?)
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -257,7 +284,14 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         let renamed_files = serde_json::to_string(&*torrent.shared.renames.read())?;
-        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7,renamed_files=$8,output_folder=$10,final_output=$9 WHERE id = $3")
+        let tracker_override = torrent
+            .shared
+            .tracker_override
+            .read()
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7,renamed_files=$8,output_folder=$10,final_output=$9,labels=$11,tracker_override=$12,file_priorities=$13 WHERE id = $3")
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
                     .filter_map(|f| f.try_into().ok())
@@ -268,10 +302,13 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(i64::try_from(torrent.transfer_totals().uploaded_bytes)?)
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
             .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
-            .bind(serde_json::to_string(&torrent.seed_limits())?)
+            .bind(serde_json::to_string(&torrent.configured_seed_limits())?)
             .bind(renamed_files)
             .bind(torrent.pending_output_folder().map(|p|p.to_string_lossy().into_owned()))
             .bind(torrent.output_folder().to_str().context("output folder")?.to_owned())
+            .bind(serde_json::to_string(&torrent.labels())?)
+            .bind(tracker_override)
+            .bind(serde_json::to_string(&torrent.file_priorities())?)
             .execute(&self.pool)
             .await
             .context("error executing UPDATE torrents")?;

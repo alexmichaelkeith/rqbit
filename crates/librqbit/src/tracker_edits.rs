@@ -108,6 +108,7 @@ impl Session {
             };
             Some((live.clone(), live.take_trackers()))
         });
+        self.apply_seed_rules(handle);
         if let Some((live, monitor)) = old {
             if let Some(monitor) = monitor {
                 monitor.stop().await;

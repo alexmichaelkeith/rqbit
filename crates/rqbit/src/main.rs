@@ -735,6 +735,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         disable_trackers: opts.disable_trackers,
         trackers,
         peer_limit: opts.peer_limit,
+        seed_rules: Default::default(),
         activity_limits: librqbit::ActivityLimits {
             max_downloads: opts.max_active_downloads,
             max_seeds: opts.max_active_seeds,

@@ -204,3 +204,48 @@ pub async fn h_set_seed_limits(
         })?;
     Ok(Json(limits))
 }
+
+pub async fn h_get_labels(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.mgr_handle(id)?.labels()))
+}
+
+pub async fn h_set_labels(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+    Json(labels): Json<crate::TorrentLabels>,
+) -> Result<impl IntoResponse> {
+    use axum::http::StatusCode;
+    let torrent = state.api.mgr_handle(id)?;
+    state
+        .api
+        .session()
+        .update_labels(&torrent, labels)
+        .await
+        .map_err(|e| match e {
+            crate::SeedRuleError::Limit(crate::SeedLimitError::Missing) => {
+                (StatusCode::NOT_FOUND, "Torrent removed")
+            }
+            _ => (StatusCode::UNPROCESSABLE_ENTITY, "Invalid category or tag"),
+        })?;
+    Ok(Json(torrent.labels()))
+}
+
+pub async fn h_get_seed_rules(State(state): State<ApiState>) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.session().seed_rules()))
+}
+
+pub async fn h_set_seed_rules(
+    State(state): State<ApiState>,
+    Json(rules): Json<crate::SeedRules>,
+) -> Result<impl IntoResponse> {
+    state.api.session().set_seed_rules(rules).map_err(|_| {
+        (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid category, tracker hostname or share limit",
+        )
+    })?;
+    Ok(Json(state.api.session().seed_rules()))
+}

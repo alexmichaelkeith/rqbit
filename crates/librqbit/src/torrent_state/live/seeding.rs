@@ -54,6 +54,7 @@ pub struct SeedStats {
 }
 
 pub(crate) struct Clock {
+    configured: SeedLimits,
     limits: SeedLimits,
     elapsed: Duration,
     since: Option<Instant>,
@@ -74,6 +75,7 @@ enum Alarm {
 impl Clock {
     pub(crate) fn new(elapsed_ms: u64, limits: SeedLimits) -> Self {
         Self {
+            configured: limits,
             limits,
             elapsed: Duration::from_millis(elapsed_ms),
             since: None,
@@ -156,6 +158,12 @@ impl Clock {
 }
 
 impl ManagedTorrent {
+    /// The explicit per-torrent limits. Empty means inherit session policy.
+    pub fn configured_seed_limits(&self) -> SeedLimits {
+        self.shared.seeding.lock().configured
+    }
+
+    /// The effective limits, including category and tracker policy.
     pub fn seed_limits(&self) -> SeedLimits {
         self.shared.seeding.lock().limits
     }
@@ -185,13 +193,29 @@ impl Session {
         {
             return Err(SeedLimitError::Missing);
         }
-        torrent.shared.seeding.lock().limits = limits;
+        torrent.shared.seeding.lock().configured = limits;
+        self.apply_seed_rules(torrent);
+        self.try_update_persistence_metadata(torrent).await;
+        Ok(())
+    }
+
+    pub(crate) fn apply_seed_rules(&self, torrent: &ManagedTorrent) {
+        {
+            let mut clock = torrent.shared.seeding.lock();
+            let effective = if clock.configured == SeedLimits::default() {
+                self.seed_rules.read().inherited(torrent)
+            } else {
+                clock.configured
+            };
+            if clock.limits == effective {
+                return;
+            }
+            clock.limits = effective;
+        }
         if let Some(live) = torrent.live() {
             live.watch_seed_limits();
             live.seed_alarm.notify_one();
         }
-        self.try_update_persistence_metadata(torrent).await;
-        Ok(())
     }
 }
 

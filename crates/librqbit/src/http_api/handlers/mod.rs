@@ -106,6 +106,22 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
             "Replace file priorities in metadata order",
         ),
         (
+            "GET /torrents/{id_or_infohash}/labels",
+            "Get the torrent category and tags",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/labels",
+            "Replace the torrent category and tags",
+        ),
+        (
+            "GET /torrents/seed_rules",
+            "Get category and tracker share limits",
+        ),
+        (
+            "POST /torrents/seed_rules",
+            "Replace category and tracker share limits",
+        ),
+        (
             "GET /torrents/{id_or_infohash}/seed_limits",
             "Get the torrent's share limits",
         ),
@@ -187,6 +203,8 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/stats", get(torrents::h_session_stats))
         .route("/torrents", get(torrents::h_torrents_list))
         .route("/torrents/{id}/storage", get(storage::get))
+        .route("/torrents/{id}/labels", get(configure::h_get_labels))
+        .route("/torrents/seed_rules", get(configure::h_get_seed_rules))
         .route(
             "/torrents/{id}/seed_limits",
             get(configure::h_get_seed_limits),
@@ -231,6 +249,8 @@ pub fn make_api_router(state: ApiState) -> Router {
             .route("/torrents", post(torrents::h_torrents_post))
             .route("/torrents/{id}/move", post(storage::move_storage))
             .route("/torrents/{id}/rename", post(storage::rename))
+            .route("/torrents/{id}/labels", post(configure::h_set_labels))
+            .route("/torrents/seed_rules", post(configure::h_set_seed_rules))
             .route(
                 "/torrents/{id}/seed_limits",
                 post(configure::h_set_seed_limits),
