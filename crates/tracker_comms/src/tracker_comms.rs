@@ -646,13 +646,26 @@ impl TrackerComms {
         match addrs {
             UdpTrackerResolveResult::One(addr) => request(addr).await,
             UdpTrackerResolveResult::Two(v4, v6) => {
-                let (a, b) = tokio::join!(request(v4.into()), request(v6.into()));
-                match (a, b) {
-                    (Ok(mut a), Ok(b)) => {
-                        a.peers.extend(b.peers);
-                        Ok(a)
+                // A routed interface may have DNS records for both families
+                // while only one can reach the tracker. Never hold a successful
+                // reply for the other family's ten-second network timeout.
+                let v4 = request(v4.into());
+                let v6 = request(v6.into());
+                tokio::pin!(v4, v6);
+                let (first, other) = tokio::select! {
+                    r = &mut v4 => (r, v6),
+                    r = &mut v6 => (r, v4),
+                };
+                match first {
+                    Err(e) => other.await.or(Err(e)),
+                    Ok(mut result) => {
+                        if let Ok(Ok(second)) =
+                            tokio::time::timeout(Duration::from_millis(250), other).await
+                        {
+                            result.peers.extend(second.peers);
+                        }
+                        Ok(result)
                     }
-                    (a, b) => a.or(b),
                 }
             }
         }

@@ -113,16 +113,20 @@ impl TrackerScrape {
             )
             .await
             .map_err(|_| ScrapeError::Transport)?;
-            let addr = match addresses {
-                UdpTrackerResolveResult::One(addr) => addr,
-                UdpTrackerResolveResult::Two(addr, _) => addr.into(),
-            };
-            return self
-                .comms
-                .udp
-                .scrape(addr, hash)
-                .await
-                .map_err(|_| ScrapeError::Transport);
+            let request = |addr| self.comms.udp.scrape(addr, hash);
+            return match addresses {
+                UdpTrackerResolveResult::One(addr) => request(addr).await,
+                UdpTrackerResolveResult::Two(v4, v6) => {
+                    // Scrape counts refer to the same swarm. Use one answer.
+                    futures::future::select_ok([
+                        Box::pin(request(v4.into())),
+                        Box::pin(request(v6.into())),
+                    ])
+                    .await
+                    .map(|(counts, _)| counts)
+                }
+            }
+            .map_err(|_| ScrapeError::Transport);
         }
         let response = self
             .comms

@@ -497,3 +497,77 @@ async fn tracker_response_limit_applies_to_fixed_and_chunked_bodies() -> anyhow:
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn dual_stack_udp_announce_and_scrape_tolerate_a_silent_ipv4_route() -> anyhow::Result<()> {
+    use librqbit_core::dns::ResolveFuture;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    struct Loopback([SocketAddr; 2]);
+    impl HostResolver for Loopback {
+        fn resolve<'a>(&'a self, host: &'a str, _port: u16) -> ResolveFuture<'a> {
+            assert_eq!(host, "tracker.invalid");
+            Box::pin(async { Ok(self.0.to_vec()) })
+        }
+    }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let tracker = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await?;
+    let resolver = Arc::new(Loopback([silent.local_addr()?, tracker.local_addr()?]));
+    let cancel = CancellationToken::new();
+    let comms = Arc::new(TrackerComms::new(
+        Id20::new([1; 20]),
+        Id20::new([2; 20]),
+        Box::new(()),
+        None,
+        watch::channel(Some(41000)).1,
+        reqwest::Client::builder().no_proxy().build()?,
+        UdpTrackerClient::new(cancel.clone(), None).await?,
+        Some(resolver),
+    ));
+    let url = Url::parse("udp://tracker.invalid:6969/announce")?;
+    let (mut peers, handle) = comms
+        .start_tiers(vec![vec![url]], true, cancel.child_token())
+        .unwrap();
+    let server = async {
+        let mut buf = [0; 1024];
+        for action in [0u32, 1, 2, 1] {
+            let (_, client) = tracker.recv_from(&mut buf).await?;
+            assert_eq!(buf[8..12], action.to_be_bytes());
+            let mut reply = buf[8..16].to_vec();
+            match action {
+                0 => reply.extend(99u64.to_be_bytes()),
+                1 => {
+                    reply.extend(600u32.to_be_bytes());
+                    reply.extend([0; 8]);
+                    reply.extend(Ipv6Addr::LOCALHOST.octets());
+                    reply.extend(6200u16.to_be_bytes());
+                }
+                2 => {
+                    for count in [7u32, 9, 3] {
+                        reply.extend(count.to_be_bytes());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            tracker.send_to(&reply, client).await?;
+        }
+        assert_eq!(buf[80..84], tracker_comms_udp::EVENT_STOPPED.to_be_bytes());
+        Ok::<_, anyhow::Error>(())
+    };
+    let client = async {
+        assert_eq!(peers.next().await, Some((Ipv6Addr::LOCALHOST, 6200).into()));
+        let counts = handle.scrape.scrape().await?;
+        assert_eq!(counts.seeders, Some(7));
+        assert_eq!(counts.completed, Some(9));
+        assert_eq!(counts.leechers, Some(3));
+        handle.stop().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(4), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    cancel.cancel();
+    Ok(())
+}
