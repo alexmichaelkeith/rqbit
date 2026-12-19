@@ -148,6 +148,7 @@ impl JsonSessionPersistenceStore {
         }
 
         let st = SerializedTorrent {
+            network: super::NetworkSettings::from_handle(torrent),
             trackers: torrent
                 .shared()
                 .trackers
@@ -198,7 +199,19 @@ impl JsonSessionPersistenceStore {
             }
         }
 
-        self.db_content.write().await.torrents.insert(id, st);
+        {
+            let mut db = self.db_content.write().await;
+            // A metadata update racing removal must not reinsert the torrent.
+            if !write_torrent_file
+                && !db
+                    .torrents
+                    .get(&id)
+                    .is_some_and(|t| t.info_hash == st.info_hash)
+            {
+                anyhow::bail!("torrent is no longer persisted");
+            }
+            db.torrents.insert(id, st);
+        }
         self.flush().await?;
 
         Ok(())
@@ -292,7 +305,7 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
 
     async fn checkpoint(
         &self,
-        snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
+        snapshots: &[super::Checkpoint],
         session: crate::TransferTotals,
     ) -> anyhow::Result<()> {
         let mut dirty = false;
@@ -306,15 +319,24 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
                 totals.uploaded_bytes = totals.uploaded_bytes.max(session.uploaded_bytes);
                 dirty = true;
             }
-            for &(id, hash, totals, seed_time_ms) in snapshots {
+            for &super::Checkpoint {
+                id,
+                hash,
+                totals,
+                seed_time_ms,
+                network,
+            } in snapshots
+            {
                 let Some(t) = db.torrents.get_mut(&id) else {
                     continue;
                 };
                 if hash == t.info_hash
                     && (totals.uploaded_bytes > t.totals.uploaded_bytes
                         || totals.downloaded_bytes > t.totals.downloaded_bytes
-                        || seed_time_ms > t.seed_time_ms)
+                        || seed_time_ms > t.seed_time_ms
+                        || network != t.network)
                 {
+                    t.network = network;
                     t.seed_time_ms = t.seed_time_ms.max(seed_time_ms);
                     t.totals.uploaded_bytes = t.totals.uploaded_bytes.max(totals.uploaded_bytes);
                     t.totals.downloaded_bytes =

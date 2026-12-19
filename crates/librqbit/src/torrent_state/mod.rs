@@ -379,13 +379,20 @@ impl ManagedTorrent {
     /// Changing caps leaves existing peer connections intact. New peers wait
     /// for usage to fall under the cap. The settings survive pause/resume.
     pub fn set_limits(&self, config: TorrentLimits) {
-        self.shared.peer_limit.set(config.peer_limit);
+        self.shared.peer_limit.set(Some(config.peer_limit));
         self.shared
             .ratelimits
             .set_upload_bps(config.rates.upload_bps);
         self.shared
             .ratelimits
             .set_download_bps(config.rates.download_bps);
+    }
+
+    /// Remove per-torrent limits and inherit the session peer cap.
+    pub fn clear_limits(&self) {
+        self.shared.peer_limit.set(None);
+        self.shared.ratelimits.set_upload_bps(None);
+        self.shared.ratelimits.set_download_bps(None);
     }
 
     /// Request a fresh announce, honoring the tracker's minimum interval.

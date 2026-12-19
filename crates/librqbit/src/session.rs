@@ -1351,13 +1351,12 @@ impl Session {
         };
         let snapshots = self.with_torrents(|torrents| {
             torrents
-                .map(|(id, torrent)| {
-                    (
-                        id,
-                        torrent.info_hash(),
-                        torrent.transfer_totals(),
-                        torrent.seed_stats().elapsed_ms,
-                    )
+                .map(|(id, torrent)| crate::session_persistence::Checkpoint {
+                    id,
+                    hash: torrent.info_hash(),
+                    totals: torrent.transfer_totals(),
+                    seed_time_ms: torrent.seed_stats().elapsed_ms,
+                    network: crate::session_persistence::NetworkSettings::from_handle(torrent),
                 })
                 .collect_vec()
         });
@@ -1754,7 +1753,8 @@ impl Session {
                 resumed_clean: Default::default(),
                 tracker_reports: Default::default(),
                 peer_limit: crate::limits::PeerLimit::new(
-                    opts.peer_limit.or(self.peer_limit).unwrap_or(128),
+                    opts.peer_limit,
+                    self.peer_limit.unwrap_or(128),
                 ),
                 ratelimits: Limits::new(opts.ratelimits),
                 labels: parking_lot::RwLock::new(labels),

@@ -46,6 +46,11 @@ pub async fn h_set_torrent_limits(
 ) -> Result<impl IntoResponse> {
     let torrent = state.api.mgr_handle(id)?;
     torrent.set_limits(limits);
+    state
+        .api
+        .session()
+        .try_update_persistence_metadata(&torrent)
+        .await;
     Ok(Json(torrent.limits()))
 }
 

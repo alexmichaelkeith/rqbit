@@ -126,11 +126,11 @@ pub struct TorrentLimits {
 #[derive(Default)]
 struct PeerUsage {
     used: usize,
-    limit: usize,
+    configured: Option<usize>,
 }
 
-#[derive(Default)]
 pub(crate) struct PeerLimit {
+    session_default: usize,
     usage: parking_lot::Mutex<PeerUsage>,
     available: tokio::sync::Notify,
 }
@@ -145,24 +145,33 @@ impl Drop for PeerPermit {
 }
 
 impl PeerLimit {
-    pub fn new(limit: usize) -> Arc<Self> {
-        let peers = Arc::new(Self::default());
-        peers.set(limit);
-        peers
+    pub fn new(configured: Option<usize>, session_default: usize) -> Arc<Self> {
+        Arc::new(Self {
+            session_default,
+            usage: parking_lot::Mutex::new(PeerUsage {
+                used: 0,
+                configured,
+            }),
+            available: Default::default(),
+        })
     }
 
     pub fn get(&self) -> usize {
-        self.usage.lock().limit
+        self.configured().unwrap_or(self.session_default)
     }
 
-    pub fn set(&self, limit: usize) {
-        self.usage.lock().limit = limit;
+    pub fn configured(&self) -> Option<usize> {
+        self.usage.lock().configured
+    }
+
+    pub fn set(&self, limit: Option<usize>) {
+        self.usage.lock().configured = limit;
         self.available.notify_one();
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Option<PeerPermit> {
         let mut usage = self.usage.lock();
-        if usage.used >= usage.limit {
+        if usage.used >= usage.configured.unwrap_or(self.session_default) {
             return None;
         }
         usage.used += 1;
@@ -185,16 +194,16 @@ mod tests {
 
     #[tokio::test]
     async fn torrent_limits_shrink_wait_and_grow_without_dropping_active_peers() {
-        let peers = PeerLimit::new(2);
+        let peers = PeerLimit::new(None, 2);
         let a = peers.try_acquire().unwrap();
         let b = peers.try_acquire().unwrap();
         let waiting = peers.acquire();
         tokio::pin!(waiting);
         assert!(futures::poll!(&mut waiting).is_pending());
-        peers.set(1);
+        peers.set(Some(1));
         drop(a);
         assert!(futures::poll!(&mut waiting).is_pending());
-        peers.set(2);
+        peers.set(None);
         assert!(futures::poll!(&mut waiting).is_ready());
         drop(b);
         assert!(peers.try_acquire().is_some());

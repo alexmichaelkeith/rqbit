@@ -18,8 +18,39 @@ use crate::{
     torrent_state::ManagedTorrentHandle,
 };
 
+/// Persist only explicit overrides. A change to the session's default peer
+/// limit must still apply to restored torrents without an override.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Eq, PartialEq)]
+#[serde(default)]
+pub struct NetworkSettings {
+    peer_limit: Option<usize>,
+    rates: crate::limits::LimitsConfig,
+    disable_trackers: bool,
+}
+
+impl NetworkSettings {
+    pub(crate) fn from_handle(torrent: &ManagedTorrentHandle) -> Self {
+        Self {
+            peer_limit: torrent.shared.peer_limit.configured(),
+            rates: torrent.shared.ratelimits.get_config(),
+            disable_trackers: torrent.shared.options.disable_trackers,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Checkpoint {
+    pub id: TorrentId,
+    pub hash: Id20,
+    pub totals: crate::TransferTotals,
+    pub seed_time_ms: u64,
+    pub network: NetworkSettings,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SerializedTorrent {
+    #[serde(default)]
+    network: NetworkSettings,
     #[serde(
         serialize_with = "serialize_info_hash",
         deserialize_with = "deserialize_info_hash"
@@ -81,6 +112,9 @@ impl SerializedTorrent {
         let opts = AddTorrentOptions {
             incomplete_folder,
             paused: self.is_paused,
+            disable_trackers: self.network.disable_trackers,
+            peer_limit: self.network.peer_limit,
+            ratelimits: self.network.rates,
             renamed_files: self.renamed_files,
             tracker_tiers: self.tracker_override,
             file_priorities: self.file_priorities,
@@ -107,7 +141,7 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
     /// desired startup state and must not resurrect a removed torrent.
     async fn checkpoint(
         &self,
-        snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
+        snapshots: &[Checkpoint],
         session: crate::TransferTotals,
     ) -> anyhow::Result<()>;
     async fn save_clean(&self, _torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {

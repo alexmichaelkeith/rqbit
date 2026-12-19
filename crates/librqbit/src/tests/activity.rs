@@ -533,3 +533,86 @@ async fn seed_rules_refresh_live_deadline_and_do_not_unpause() -> anyhow::Result
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn torrent_limits_restore_overrides_follow_defaults_and_ignore_deleted_updates()
+-> anyhow::Result<()> {
+    use crate::limits::{LimitsConfig, TorrentLimits};
+    use std::num::NonZeroU32;
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let open = |peer_limit| {
+        Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                peer_limit: Some(peer_limit),
+                disable_trackers: true,
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open(5).await?;
+    let changed = add(&session, "live").await?;
+    let inherited = add(&session, "auto").await?;
+    let explicit = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture("same")),
+            Some(AddTorrentOptions {
+                disable_trackers: true,
+                peer_limit: Some(5),
+                ratelimits: LimitsConfig {
+                    upload_bps: NonZeroU32::new(2048),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("per-torrent override")?;
+    explicit.wait_until_initialized().await?;
+    let caps = TorrentLimits {
+        peer_limit: 0,
+        rates: LimitsConfig {
+            upload_bps: NonZeroU32::new(65536),
+            download_bps: NonZeroU32::new(512),
+        },
+    };
+    // No pause or metadata edits before shutdown. Persist the live change
+    // even when neither traffic counter advanced.
+    changed.set_limits(caps);
+    let (first, second, third) = (changed.id(), inherited.id(), explicit.id());
+    session.stop().await;
+    drop((session, changed, inherited, explicit));
+    let session = open(12).await?;
+    let changed = session.get(first.into()).context("changed")?;
+    let inherited = session.get(second.into()).context("inherited")?;
+    let explicit = session.get(third.into()).context("explicit")?;
+    assert_eq!(changed.limits(), caps);
+    assert_eq!(inherited.limits().peer_limit, 12);
+    assert_eq!(explicit.limits().peer_limit, 5);
+    assert_eq!(explicit.limits().rates.upload_bps, NonZeroU32::new(2048));
+    assert!(explicit.shared.options.disable_trackers);
+    assert!(!inherited.shared.options.disable_trackers);
+    changed.clear_limits();
+    assert_eq!(changed.limits(), inherited.limits());
+    session.delete(third.into(), false).await?;
+    session.try_update_persistence_metadata(&explicit).await;
+    session.stop().await;
+    drop((session, changed, inherited, explicit));
+    let session = open(7).await?;
+    assert!(session.get(third.into()).is_none());
+    assert_eq!(
+        session.get(first.into()).context("cleared")?.limits(),
+        TorrentLimits {
+            peer_limit: 7,
+            rates: LimitsConfig::default()
+        }
+    );
+    session.stop().await;
+    Ok(())
+}
