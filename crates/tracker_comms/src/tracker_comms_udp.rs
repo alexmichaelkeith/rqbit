@@ -53,6 +53,22 @@ pub enum Request {
 }
 
 impl Request {
+    /// BEP 41 URLData options follow the 98-byte BEP 15 announce. Do not
+    /// send a partial option if the complete target cannot fit.
+    fn packet(&self, tid: TransactionId, url_data: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut packet = vec![0; 98];
+        let len = self.serialize(tid, &mut packet)?;
+        packet.truncate(len);
+        if matches!(self, Self::Announce(..)) {
+            anyhow::ensure!(url_data.len() <= 16 * 1024, "UDP tracker target too long");
+            for part in url_data.chunks(u8::MAX as usize) {
+                packet.extend_from_slice(&[2, part.len() as u8]);
+                packet.extend_from_slice(part);
+            }
+        }
+        Ok(packet)
+    }
+
     pub fn serialize(
         &self,
         transaction_id: TransactionId,
@@ -383,7 +399,7 @@ impl UdpTrackerClient {
             return Ok(m.id);
         }
 
-        let response = self.request(addr, Request::Connect).await?;
+        let response = self.request(addr, Request::Connect, &[]).await?;
         match response {
             Response::Connect(connection_id) => {
                 self.state.locked.write().connections.insert(
@@ -399,15 +415,19 @@ impl UdpTrackerClient {
         }
     }
 
-    async fn request(&self, addr: SocketAddr, request: Request) -> anyhow::Result<Response> {
+    async fn request(
+        &self,
+        addr: SocketAddr,
+        request: Request,
+        url_data: &[u8],
+    ) -> anyhow::Result<Response> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let tid_g = self.reserve_transaction_id(canonical_endpoint(addr), tx)?;
 
-        let mut write_buf = [0u8; 1024];
-        let len = request.serialize(tid_g.tid, &mut write_buf)?;
+        let write_buf = request.packet(tid_g.tid, url_data)?;
         self.state
             .sock
-            .send_to(&write_buf[..len], addr)
+            .send_to(&write_buf, addr)
             .await
             .with_context(|| format!("error sending to {addr:?}"))?;
 
@@ -458,7 +478,7 @@ impl UdpTrackerClient {
         hash: Id20,
     ) -> anyhow::Result<crate::TrackerCounts> {
         let id = self.get_connection_id(addr).await?;
-        match self.request(addr, Request::Scrape(id, hash)).await? {
+        match self.request(addr, Request::Scrape(id, hash), &[]).await? {
             Response::Scrape(counts) => Ok(counts),
             _ => bail!("unexpected UDP scrape response"),
         }
@@ -469,9 +489,18 @@ impl UdpTrackerClient {
         tracker: SocketAddr,
         fields: AnnounceFields,
     ) -> anyhow::Result<AnnounceResponse> {
+        self.announce_with_url_data(tracker, fields, &[]).await
+    }
+
+    pub(crate) async fn announce_with_url_data(
+        &self,
+        tracker: SocketAddr,
+        fields: AnnounceFields,
+        url_data: &[u8],
+    ) -> anyhow::Result<AnnounceResponse> {
         let connection_id = self.get_connection_id(tracker).await?;
         let request = Request::Announce(connection_id, fields);
-        let response = self.request(tracker, request).await?;
+        let response = self.request(tracker, request, url_data).await?;
         match response {
             Response::Announce(r) => Ok(r),
             other => bail!("unexpected response {other:?}, expected announce"),
@@ -548,6 +577,47 @@ mod tests {
         }
         cancel.cancel();
         Ok(())
+    }
+
+    #[test]
+    fn udp_url_data_obeys_option_boundaries_and_excludes_non_announces() {
+        let hash = Id20::new([0; 20]);
+        let announce = Request::Announce(
+            42,
+            AnnounceFields {
+                info_hash: hash,
+                peer_id: hash,
+                downloaded: 0,
+                left: 3,
+                uploaded: 0,
+                event: EVENT_NONE,
+                key: 0,
+                port: 6001,
+            },
+        );
+        let base = announce.packet(1, &[]).unwrap();
+        assert_eq!(base.len(), 98);
+        for len in [1, 254, 255, 256, 510, 511, 1024, 16 * 1024] {
+            let data = vec![b'x'; len];
+            let packet = announce.packet(1, &data).unwrap();
+            assert!(packet.starts_with(&base));
+            let mut tail = &packet[98..];
+            for part in data.chunks(255) {
+                assert_eq!(tail[..2], [2, part.len() as u8]);
+                assert_eq!(&tail[2..2 + part.len()], part);
+                tail = &tail[2 + part.len()..];
+            }
+            assert!(tail.is_empty());
+        }
+        assert!(announce.packet(1, &vec![0; 16 * 1024 + 1]).is_err());
+        assert_eq!(Request::Connect.packet(1, b"/anything").unwrap().len(), 16);
+        assert_eq!(
+            Request::Scrape(2, hash)
+                .packet(1, b"/anything")
+                .unwrap()
+                .len(),
+            36
+        );
     }
 
     #[test]

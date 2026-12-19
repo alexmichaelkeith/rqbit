@@ -640,7 +640,9 @@ impl TrackerComms {
             self.resolver.as_deref(),
         )
         .await?;
-        let request = |addr| self.tracker_one_request_udp(addr, event, port);
+        // BEP 41 carries the encoded path and query without authority or fragment.
+        let url_data = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let request = |addr| self.tracker_one_request_udp(addr, event, port, url_data.as_bytes());
         match addrs {
             UdpTrackerResolveResult::One(addr) => request(addr).await,
             UdpTrackerResolveResult::Two(v4, v6) => {
@@ -755,6 +757,7 @@ impl TrackerComms {
         addr: SocketAddr,
         event: Option<Event>,
         announce_port: u16,
+        url_data: &[u8],
     ) -> anyhow::Result<AnnounceResponse> {
         use tracker_comms_udp::{
             AnnounceFields, EVENT_COMPLETED, EVENT_NONE, EVENT_STARTED, EVENT_STOPPED,
@@ -776,7 +779,10 @@ impl TrackerComms {
             key: self.key,
             port: announce_port,
         };
-        let response = self.udp.announce(addr, request).await?;
+        let response = self
+            .udp
+            .announce_with_url_data(addr, request, url_data)
+            .await?;
         Ok(AnnounceResponse {
             counts: TrackerCounts {
                 seeders: Some(response.seeders.into()),

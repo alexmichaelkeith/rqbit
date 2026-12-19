@@ -165,7 +165,7 @@ async fn udp_monitor_reannounces_latest_port_on_the_wire() {
             match action {
                 0 => response.extend_from_slice(&42u64.to_be_bytes()),
                 1 => {
-                    assert_eq!(n, 98);
+                    assert_eq!(&buffer[98..n], b"\x02\x09/announce");
                     seen_tx
                         .send(u16::from_be_bytes(buffer[96..98].try_into().unwrap()))
                         .unwrap();
@@ -227,16 +227,34 @@ async fn udp_lifecycle_reports_real_traffic_and_verified_left_only_once() {
     let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    let url = Url::parse(&format!("udp://{}/announce", socket.local_addr().unwrap())).unwrap();
+    let target = format!(
+        "/path%2Fpart/announce?group=a+b&padding={}",
+        "x".repeat(500)
+    );
+    let url = Url::parse(&format!(
+        "udp://{}{target}#unused",
+        socket.local_addr().unwrap()
+    ))
+    .unwrap();
     let (seen, mut rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         let mut bytes = [0; 1024];
         loop {
-            let (_, addr) = socket.recv_from(&mut bytes).await.unwrap();
+            let (n, addr) = socket.recv_from(&mut bytes).await.unwrap();
             let mut response = bytes[8..16].to_vec();
             match u32::from_be_bytes(bytes[8..12].try_into().unwrap()) {
-                0 => response.extend_from_slice(&42u64.to_be_bytes()),
+                0 => {
+                    assert_eq!(n, 16);
+                    response.extend_from_slice(&42u64.to_be_bytes());
+                }
                 1 => {
+                    let mut tail = &bytes[98..n];
+                    for chunk in target.as_bytes().chunks(255) {
+                        assert_eq!(tail[..2], [2, chunk.len() as u8]);
+                        assert_eq!(&tail[2..chunk.len() + 2], chunk);
+                        tail = &tail[chunk.len() + 2..];
+                    }
+                    assert!(tail.is_empty());
                     let value = |i| u64::from_be_bytes(bytes[i..i + 8].try_into().unwrap());
                     let event = u32::from_be_bytes(bytes[80..84].try_into().unwrap());
                     seen.send((event, value(56), value(64), value(72))).unwrap();
@@ -244,6 +262,7 @@ async fn udp_lifecycle_reports_real_traffic_and_verified_left_only_once() {
                     response.extend_from_slice(&[0; 8]);
                 }
                 2 => {
+                    assert_eq!(n, 36);
                     assert_eq!(bytes[16..36], [0; 20]);
                     for count in [13u32, 151, 23] {
                         response.extend_from_slice(&count.to_be_bytes());
