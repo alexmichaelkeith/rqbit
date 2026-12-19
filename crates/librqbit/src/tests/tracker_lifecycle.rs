@@ -203,6 +203,15 @@ async fn check_private_tracker(ip: IpAddr) -> anyhow::Result<()> {
     assert_eq!(std::fs::read(destination.path().join("test"))?, b"abc");
     let reports = handle.stats().trackers;
     assert_eq!(reports.len(), 2);
+    assert_eq!(
+        reports
+            .iter()
+            .map(|r| (r.tier, r.position, r.active))
+            .collect::<Vec<_>>(),
+        [(0, 0, false), (1, 0, true)]
+    );
+    let serialized = serde_json::to_string(&reports)?;
+    assert!(!serialized.contains("/backup") && !serialized.contains("/unavailable"));
     let good = reports
         .iter()
         .find(|t| t.failure.is_none())
@@ -215,6 +224,7 @@ async fn check_private_tracker(ip: IpAddr) -> anyhow::Result<()> {
     assert_eq!(seed.transfer_totals().uploaded_bytes, 3);
     assert_eq!(handle.transfer_totals().downloaded_bytes, 3);
     session.pause(&handle).await?;
+    assert!(handle.stats().trackers.iter().all(|r| !r.active));
     expect(&mut seen, "/backup", "stopped", 3, 0).await?;
     session.unpause(&handle).await?;
     expect(&mut seen, "/unavailable", "started", 3, 0).await?;

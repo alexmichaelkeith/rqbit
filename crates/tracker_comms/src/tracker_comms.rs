@@ -177,6 +177,15 @@ impl TorrentStatsProvider for () {
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
+// Retain the configured order across BEP 12 shuffles and promotions. A
+// sanitized origin alone cannot identify two private paths on one host.
+#[derive(Clone, PartialEq, Eq)]
+struct TrackerTarget {
+    url: Url,
+    tier: usize,
+    position: usize,
+}
+
 pub struct TrackerHandle {
     pub scrape: TrackerScrape,
     completed: Arc<Notify>,
@@ -391,16 +400,29 @@ impl TrackerComms {
     /// BEP 12 tiers. BEP 27 keeps a private swarm on the successful URL until it fails.
     pub fn start_tiers(
         self: Arc<Self>,
-        mut tiers: Vec<Vec<Url>>,
+        tiers: Vec<Vec<Url>>,
         private: bool,
         stop: CancellationToken,
     ) -> Option<(BoxStream<'static, SocketAddr>, TrackerHandle)> {
         let mut seen = HashSet::new();
-        for tier in &mut tiers {
-            tier.retain(|url| supported(url) && seen.insert(url.clone()));
-            tier.shuffle(&mut rand::rng());
+        let mut targets = Vec::with_capacity(tiers.len());
+        for (tier, urls) in tiers.into_iter().enumerate() {
+            let mut row = Vec::with_capacity(urls.len());
+            for (position, url) in urls.into_iter().enumerate() {
+                if supported(&url) && seen.insert(url.clone()) {
+                    row.push(TrackerTarget {
+                        url,
+                        tier,
+                        position,
+                    });
+                }
+            }
+            if !row.is_empty() {
+                row.shuffle(&mut rand::rng());
+                targets.push(row);
+            }
         }
-        tiers.retain(|tier| !tier.is_empty());
+        let tiers = targets;
         if tiers.is_empty() {
             return None;
         }
@@ -452,14 +474,14 @@ impl TrackerComms {
     #[allow(clippy::too_many_arguments)]
     async fn monitor(
         &self,
-        mut tiers: Vec<Vec<Url>>,
+        mut tiers: Vec<Vec<TrackerTarget>>,
         private: bool,
         tx: tokio::sync::mpsc::Sender<SocketAddr>,
         stop: CancellationToken,
         completed: Arc<Notify>,
         refresh: Arc<Notify>,
         mut completion_sent: bool,
-        active_url: Arc<parking_lot::Mutex<Option<Url>>>,
+        active_url: Arc<parking_lot::Mutex<Option<TrackerTarget>>>,
     ) {
         let mut port_rx = self.announce_port_rx.clone();
         let mut active: Option<Url> = None;
@@ -473,7 +495,8 @@ impl TrackerComms {
                 let mut success = None;
                 for tier in &mut tiers {
                     for i in 0..tier.len() {
-                        let url = &tier[i];
+                        let target = &tier[i];
+                        let url = &target.url;
                         let starting = active.as_ref() != Some(url);
                         let event = if starting {
                             pending_start = Some(url.clone());
@@ -517,6 +540,9 @@ impl TrackerComms {
                                 self.stats.on_status(
                                     url,
                                     TrackerStatus {
+                                        tier: target.tier,
+                                        position: target.position,
+                                        active: !starting,
                                         endpoint,
                                         failure: Some(failure),
                                         ..Default::default()
@@ -525,16 +551,19 @@ impl TrackerComms {
                                 continue;
                             }
                         };
+                        *active_url.lock() = Some(target.clone());
                         self.stats.on_status(
                             url,
                             TrackerStatus {
+                                tier: target.tier,
+                                position: target.position,
+                                active: true,
                                 endpoint,
                                 counts: response.counts,
                                 warning: response.warning.clone(),
                                 failure: None,
                             },
                         );
-                        *active_url.lock() = Some(url.clone());
                         let switched = active.is_some() && starting;
                         let previous = active.replace(url.clone());
                         self.stats.on_peers(switched, &response.peers);
@@ -564,7 +593,7 @@ impl TrackerComms {
                 if private {
                     let winner = tiers
                         .iter()
-                        .position(|tier| tier.first() == active.as_ref())
+                        .position(|tier| tier.first().map(|target| &target.url) == active.as_ref())
                         .unwrap();
                     tiers[..=winner].rotate_right(1);
                 }

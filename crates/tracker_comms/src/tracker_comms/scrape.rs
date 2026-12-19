@@ -24,6 +24,11 @@ pub struct TrackerCounts {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TrackerStatus {
+    /// Zero-based coordinates before shuffling or promoting a successful URL.
+    pub tier: usize,
+    pub position: usize,
+    /// The current announce registration, also used for on-demand scrapes.
+    pub active: bool,
     /// Scheme, host and port only.
     pub endpoint: String,
     pub counts: TrackerCounts,
@@ -48,7 +53,7 @@ pub enum ScrapeError {
 #[derive(Clone)]
 pub struct TrackerScrape {
     pub(super) comms: Arc<TrackerComms>,
-    pub(super) active: Arc<Mutex<Option<Url>>>,
+    pub(super) active: Arc<Mutex<Option<super::TrackerTarget>>>,
     pub(super) stop: CancellationToken,
 }
 
@@ -87,19 +92,28 @@ fn parse(bytes: &[u8], hash: Id20) -> Result<TrackerCounts, ScrapeError> {
 }
 
 impl TrackerScrape {
+    /// Return the active registration without revealing its URL.
+    pub fn active_position(&self) -> Option<(usize, usize)> {
+        if self.stop.is_cancelled() {
+            return None;
+        }
+        self.active.lock().as_ref().map(|t| (t.tier, t.position))
+    }
+
     pub async fn scrape(&self) -> Result<TrackerCounts, ScrapeError> {
-        let url = self.active.lock().clone().ok_or(ScrapeError::Inactive)?;
+        let target = self.active.lock().clone().ok_or(ScrapeError::Inactive)?;
+        let url = &target.url;
         let result = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return Err(ScrapeError::Inactive),
-            response = tokio::time::timeout(Duration::from_secs(10), self.request(&url)) => {
+            response = tokio::time::timeout(Duration::from_secs(10), self.request(url)) => {
                 response.map_err(|_| ScrapeError::Timeout)??
             }
         };
-        if self.active.lock().as_ref() != Some(&url) {
+        if self.active.lock().as_ref() != Some(&target) {
             return Err(ScrapeError::Inactive);
         }
-        self.comms.stats.on_scrape(&url, result);
+        self.comms.stats.on_scrape(url, result);
         Ok(result)
     }
 

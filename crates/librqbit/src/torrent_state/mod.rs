@@ -791,6 +791,7 @@ impl ManagedTorrent {
     /// Get stats.
     pub fn stats(&self) -> TorrentStats {
         use stats::TorrentStatsState as S;
+        let mut active_tracker = None;
         let mut resp = TorrentStats {
             total_bytes: self
                 .metadata
@@ -835,6 +836,7 @@ impl ManagedTorrent {
                     resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
                 }
                 ManagedTorrentState::Live(l) => {
+                    active_tracker = l.tracker_scrape().and_then(|s| s.active_position());
                     resp.state = S::Live;
                     let live_stats = LiveStats::from(l.as_ref());
                     let hns = l.get_hns().unwrap_or_default();
@@ -861,6 +863,12 @@ impl ManagedTorrent {
             }
         }
 
+        // Reports survive pause and unpause, registrations do not. Present
+        // them in configured order regardless of private URL content.
+        for report in &mut resp.trackers {
+            report.active = active_tracker == Some((report.tier, report.position));
+        }
+        resp.trackers.sort_unstable_by_key(|r| (r.tier, r.position));
         resp
     }
 
