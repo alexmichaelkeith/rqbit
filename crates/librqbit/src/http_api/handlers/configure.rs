@@ -176,3 +176,31 @@ pub async fn h_set_activity_limits(
     state.api.session().set_activity_limits(limits);
     Ok(Json(limits))
 }
+
+pub async fn h_get_seed_limits(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+) -> Result<impl IntoResponse> {
+    Ok(Json(state.api.mgr_handle(id)?.seed_limits()))
+}
+
+pub async fn h_set_seed_limits(
+    State(state): State<ApiState>,
+    Path(id): Path<crate::api::TorrentIdOrHash>,
+    Json(limits): Json<crate::SeedLimits>,
+) -> Result<impl IntoResponse> {
+    use axum::http::StatusCode;
+    let torrent = state.api.mgr_handle(id)?;
+    state
+        .api
+        .session()
+        .update_seed_limits(&torrent, limits)
+        .await
+        .map_err(|e| match e {
+            crate::SeedLimitError::Ratio => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "Choose a positive ratio")
+            }
+            crate::SeedLimitError::Missing => (StatusCode::NOT_FOUND, "Torrent removed"),
+        })?;
+    Ok(Json(limits))
+}

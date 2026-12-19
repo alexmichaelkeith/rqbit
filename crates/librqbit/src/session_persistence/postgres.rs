@@ -28,6 +28,8 @@ struct TorrentsTableRecord {
     is_paused: bool,
     uploaded_bytes: i64,
     downloaded_bytes: i64,
+    seed_time_ms: i64,
+    seed_limits: String,
 }
 
 impl TorrentsTableRecord {
@@ -46,6 +48,8 @@ impl TorrentsTableRecord {
                 clean: None,
                 tracker_override: None,
                 file_priorities: None,
+                seed_time_ms: self.seed_time_ms.try_into().ok()?,
+                seed_limits: serde_json::from_str(&self.seed_limits).ok()?,
                 totals: crate::TransferTotals {
                     uploaded_bytes: self.uploaded_bytes.try_into().ok()?,
                     downloaded_bytes: self.downloaded_bytes.try_into().ok()?,
@@ -97,6 +101,12 @@ impl PostgresSessionStorage {
             "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS downloaded_bytes BIGINT NOT NULL DEFAULT 0"
         );
 
+        exec!(
+            "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS seed_time_ms BIGINT NOT NULL DEFAULT 0"
+        );
+        exec!(
+            "ALTER TABLE torrents ADD COLUMN IF NOT EXISTS seed_limits TEXT NOT NULL DEFAULT '{}'"
+        );
         Ok(Self { pool })
     }
 }
@@ -105,17 +115,18 @@ impl PostgresSessionStorage {
 impl SessionPersistenceStore for PostgresSessionStorage {
     async fn checkpoint(
         &self,
-        snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
+        snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
     ) -> anyhow::Result<()> {
         let mut transaction = self.pool.begin().await?;
-        for &(id, hash, totals) in snapshots {
+        for &(id, hash, totals, seed_time_ms) in snapshots {
             sqlx::query("UPDATE torrents SET uploaded_bytes = GREATEST(uploaded_bytes, $3),
-                         downloaded_bytes = GREATEST(downloaded_bytes, $4)
-                         WHERE id = $1 AND info_hash = $2 AND (uploaded_bytes < $3 OR downloaded_bytes < $4)")
+                         downloaded_bytes = GREATEST(downloaded_bytes, $4),seed_time_ms = GREATEST(seed_time_ms, $5)
+                         WHERE id = $1 AND info_hash = $2 AND (uploaded_bytes < $3 OR downloaded_bytes < $4 OR seed_time_ms < $5)")
                 .bind(i32::try_from(id)?)
                 .bind(&hash.0[..])
                 .bind(i64::try_from(totals.uploaded_bytes)?)
                 .bind(i64::try_from(totals.downloaded_bytes)?)
+                .bind(i64::try_from(seed_time_ms)?)
                 .execute(&mut *transaction).await?;
         }
         transaction.commit().await?;
@@ -137,8 +148,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .as_ref()
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
-        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes)
-        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused, uploaded_bytes, downloaded_bytes, seed_time_ms, seed_limits)
+        VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         ON CONFLICT(id) DO NOTHING";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
@@ -169,6 +180,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind(torrent.is_paused())
             .bind(i64::try_from(torrent.transfer_totals().uploaded_bytes)?)
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
+            .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
+            .bind(serde_json::to_string(&torrent.seed_limits())?)
             .execute(&self.pool)
             .await
             .context("error executing INSERT INTO torrents")?;
@@ -200,7 +213,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         id: TorrentId,
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5) WHERE id = $3")
+        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2, uploaded_bytes = GREATEST(uploaded_bytes,$4), downloaded_bytes = GREATEST(downloaded_bytes,$5),seed_time_ms=GREATEST(seed_time_ms,$6),seed_limits=$7 WHERE id = $3")
             .bind(torrent.only_files().map(|v| {
                 v.into_iter()
                     .filter_map(|f| f.try_into().ok())
@@ -210,6 +223,8 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .bind::<i32>(id.try_into()?)
             .bind(i64::try_from(torrent.transfer_totals().uploaded_bytes)?)
             .bind(i64::try_from(torrent.transfer_totals().downloaded_bytes)?)
+            .bind(i64::try_from(torrent.seed_stats().elapsed_ms)?)
+            .bind(serde_json::to_string(&torrent.seed_limits())?)
             .execute(&self.pool)
             .await
             .context("error executing UPDATE torrents")?;

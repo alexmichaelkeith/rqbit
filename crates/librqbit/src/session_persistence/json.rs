@@ -158,6 +158,8 @@ impl JsonSessionPersistenceStore {
             only_files: torrent.only_files().clone(),
             is_paused: torrent.is_paused(),
             totals: torrent.transfer_totals(),
+            seed_time_ms: torrent.seed_stats().elapsed_ms,
+            seed_limits: torrent.seed_limits(),
             clean: None,
             tracker_override: torrent.shared.tracker_override.read().clone(),
             file_priorities: Some(torrent.file_priorities()),
@@ -265,19 +267,21 @@ impl BitVFactory for JsonSessionPersistenceStore {
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
     async fn checkpoint(
         &self,
-        snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
+        snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
     ) -> anyhow::Result<()> {
         let mut dirty = false;
         {
             let mut db = self.db_content.write().await;
-            for &(id, hash, totals) in snapshots {
+            for &(id, hash, totals, seed_time_ms) in snapshots {
                 let Some(t) = db.torrents.get_mut(&id) else {
                     continue;
                 };
                 if hash == t.info_hash
                     && (totals.uploaded_bytes > t.totals.uploaded_bytes
-                        || totals.downloaded_bytes > t.totals.downloaded_bytes)
+                        || totals.downloaded_bytes > t.totals.downloaded_bytes
+                        || seed_time_ms > t.seed_time_ms)
                 {
+                    t.seed_time_ms = t.seed_time_ms.max(seed_time_ms);
                     t.totals.uploaded_bytes = t.totals.uploaded_bytes.max(totals.uploaded_bytes);
                     t.totals.downloaded_bytes =
                         t.totals.downloaded_bytes.max(totals.downloaded_bytes);

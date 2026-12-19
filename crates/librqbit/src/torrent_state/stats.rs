@@ -83,6 +83,8 @@ pub struct TorrentStats {
     pub progress_bytes: u64,
     pub uploaded_bytes: u64,
     pub all_time: super::TransferTotals,
+    #[serde(default)]
+    pub seeding: crate::SeedStats,
     pub trackers: Vec<crate::TrackerStatus>,
     pub total_bytes: u64,
     pub finished: bool,
@@ -159,6 +161,7 @@ mod tests {
             progress_bytes: 10,
             uploaded_bytes: 0,
             all_time: Default::default(),
+            seeding: Default::default(),
             trackers: Vec::new(),
             total_bytes: 100,
             finished: false,

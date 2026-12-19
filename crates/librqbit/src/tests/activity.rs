@@ -175,3 +175,119 @@ async fn activity_queue_restart_distinguishes_user_pause_from_admission() -> any
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_limits_pause_idle_torrent_and_persist_only_live_time_across_restart()
+-> anyhow::Result<()> {
+    use crate::{SeedLimit, SeedLimits};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("idle"), b"abc")?;
+    let open = || {
+        Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                activity_limits: limits(1, 0),
+                disable_trackers: true,
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(state.path().into()),
+                }),
+                ..isolated()
+            },
+        )
+    };
+    let session = open().await?;
+    let a = add(&session, "idle").await?;
+    assert!(a.is_queued());
+    assert_eq!(a.seed_stats(), Default::default());
+    let idle = SeedLimits {
+        max_idle_seconds: std::num::NonZeroU64::new(1),
+        ..Default::default()
+    };
+    session.update_seed_limits(&a, idle).await?;
+    session.set_activity_limits(limits(1, 1));
+    until(|| a.seed_stats().active).await;
+    until(|| a.is_paused()).await;
+    let stats = a.seed_stats();
+    assert!(!stats.active && stats.elapsed_ms >= 1000);
+    assert_eq!(stats.paused_by, Some(SeedLimit::Idle));
+    assert!(!a.is_queued());
+    let id = a.id();
+    session.stop().await;
+    drop((a, session));
+    let session = open().await?;
+    let a = session.get(id.into()).context("restored seed")?;
+    a.wait_until_initialized().await?;
+    assert_eq!(a.seed_limits(), idle);
+    assert_eq!(a.seed_stats().elapsed_ms, stats.elapsed_ms);
+    assert!(a.is_paused());
+    let time = SeedLimits {
+        max_seconds: std::num::NonZeroU64::new(1),
+        ..Default::default()
+    };
+    session.update_seed_limits(&a, time).await?;
+    session.set_activity_limits(Default::default());
+    session.unpause(&a).await?;
+    until(|| a.seed_stats().paused_by == Some(SeedLimit::Time)).await;
+    assert!(a.is_paused());
+    session.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_limits_ratio_never_pauses_a_downloader_and_wakes_on_live_changes()
+-> anyhow::Result<()> {
+    use crate::{SeedLimit, SeedLimits};
+    super::test_util::setup_test_logging();
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let torrent = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture("demo")),
+            Some(AddTorrentOptions {
+                initial_transfer_totals: crate::TransferTotals {
+                    uploaded_bytes: 6,
+                    downloaded_bytes: 3,
+                },
+                seed_limits: SeedLimits {
+                    max_ratio: Some(1.5),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("ratio")?;
+    torrent.wait_until_initialized().await?;
+    assert!(!torrent.seed_stats().active);
+    assert!(torrent.live().is_some());
+    let rule = |ratio| SeedLimits {
+        max_ratio: Some(ratio),
+        ..Default::default()
+    };
+    assert!(
+        session
+            .update_seed_limits(&torrent, rule(-1.0))
+            .await
+            .is_err()
+    );
+    session.update_seed_limits(&torrent, rule(3.0)).await?;
+    std::fs::write(dir.path().join("demo"), b"abc")?;
+    torrent.force_recheck().await?;
+    torrent.wait_until_initialized().await?;
+    assert!(torrent.seed_stats().active);
+    session.update_seed_limits(&torrent, rule(2.0)).await?;
+    until(|| torrent.is_paused()).await;
+    assert_eq!(torrent.stats().seeding.paused_by, Some(SeedLimit::Ratio));
+    session.stop().await;
+    Ok(())
+}

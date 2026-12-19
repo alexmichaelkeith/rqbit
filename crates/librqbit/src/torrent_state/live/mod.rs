@@ -44,6 +44,7 @@ mod hash_serve;
 mod holepunch;
 pub mod peer;
 pub mod peers;
+pub(crate) mod seeding;
 pub mod stats;
 mod trackers;
 pub(crate) mod web_seed;
@@ -216,6 +217,8 @@ pub struct TorrentStateLive {
 
     ratelimit_upload_tx: tokio::sync::mpsc::Sender<(PeerTx, ChunkInfo, CancellationToken)>,
     speed_wake: Notify,
+    seed_alarm: Notify,
+    seed_task: std::sync::Once,
 }
 
 impl TorrentStateLive {
@@ -287,6 +290,8 @@ impl TorrentStateLive {
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
             }),
+            seed_alarm: Default::default(),
+            seed_task: std::sync::Once::new(),
             files: paused.files,
             stats: Arc::new(AtomicStats {
                 have_bytes: AtomicU64::new(have_bytes),
@@ -376,6 +381,8 @@ impl TorrentStateLive {
             format!("[{}]upload_scheduler", state.shared.id),
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
+        state.set_seeding(selected_complete);
+        state.watch_seed_limits();
         Ok(state)
     }
 
@@ -889,6 +896,7 @@ impl TorrentStateLive {
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
         self.cancellation_token.cancel();
+        self.set_seeding(false);
 
         let mut g = self.lock_write("pause");
 
@@ -1312,6 +1320,9 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             .transfers
             .uploaded
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        if bytes > 0 && self.state.stats.selected_complete.load(Ordering::Acquire) {
+            self.state.seed_upload();
+        }
         self.counters
             .uploaded_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);

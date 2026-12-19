@@ -37,6 +37,10 @@ pub struct SerializedTorrent {
     file_priorities: Option<Vec<crate::FilePriority>>,
     #[serde(default)]
     totals: crate::TransferTotals,
+    #[serde(default)]
+    seed_time_ms: u64,
+    #[serde(default)]
+    seed_limits: crate::SeedLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clean: Option<resume::CleanResume>,
 }
@@ -63,6 +67,8 @@ impl SerializedTorrent {
             tracker_tiers: self.tracker_override,
             file_priorities: self.file_priorities,
             initial_transfer_totals: self.totals,
+            initial_seed_time_ms: self.seed_time_ms,
+            seed_limits: self.seed_limits,
             output_folder: Some(
                 self.output_folder
                     .to_str()
@@ -85,7 +91,7 @@ pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory 
     /// desired startup state and must not resurrect a removed torrent.
     async fn checkpoint(
         &self,
-        snapshots: &[(TorrentId, Id20, crate::TransferTotals)],
+        snapshots: &[(TorrentId, Id20, crate::TransferTotals, u64)],
     ) -> anyhow::Result<()>;
     async fn save_clean(&self, _torrents: &[ManagedTorrentHandle]) -> anyhow::Result<()> {
         Ok(())

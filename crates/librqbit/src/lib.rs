@@ -100,6 +100,7 @@ pub use session::{
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::activity::ActivityLimits;
+pub use torrent_state::live::seeding::{SeedLimit, SeedLimitError, SeedLimits, SeedStats};
 /// The native asynchronous reader returned by [`ManagedTorrent::stream`].
 ///
 /// Embedders can name this type when wrapping or storing readers:

@@ -421,6 +421,12 @@ pub struct AddTorrentOptions {
     /// Never accept counters from an HTTP or desktop add request.
     #[serde(skip)]
     pub initial_transfer_totals: crate::TransferTotals,
+    /// Previously accumulated active seeding time in milliseconds.
+    #[serde(skip)]
+    pub initial_seed_time_ms: u64,
+    /// Pause when any configured limit is reached. All disabled by default.
+    #[serde(default)]
+    pub seed_limits: crate::SeedLimits,
 
     #[serde(skip)]
     pub storage_factory: Option<BoxStorageFactory>,
@@ -1301,7 +1307,14 @@ impl Session {
         };
         let snapshots = self.with_torrents(|torrents| {
             torrents
-                .map(|(id, torrent)| (id, torrent.info_hash(), torrent.transfer_totals()))
+                .map(|(id, torrent)| {
+                    (
+                        id,
+                        torrent.info_hash(),
+                        torrent.transfer_totals(),
+                        torrent.seed_stats().elapsed_ms,
+                    )
+                })
                 .collect_vec()
         });
         if let Err(error) = store.checkpoint(&snapshots).await {
@@ -1553,6 +1566,7 @@ impl Session {
                 resolved.metadata
             }
         };
+        opts.seed_limits.validate()?;
         let file_priorities = opts
             .file_priorities
             .take()
@@ -1676,6 +1690,10 @@ impl Session {
                     opts.peer_limit.or(self.peer_limit).unwrap_or(128),
                 ),
                 ratelimits: Limits::new(opts.ratelimits),
+                seeding: parking_lot::Mutex::new(crate::torrent_state::live::seeding::Clock::new(
+                    opts.initial_seed_time_ms,
+                    opts.seed_limits,
+                )),
                 transfers: Arc::new(crate::torrent_state::Transfers {
                     uploaded: opts.initial_transfer_totals.uploaded_bytes.into(),
                     downloaded: opts.initial_transfer_totals.downloaded_bytes.into(),

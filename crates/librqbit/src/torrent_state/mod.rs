@@ -294,6 +294,7 @@ pub struct ManagedTorrentShared {
     pub(crate) tracker_override: parking_lot::RwLock<Option<Vec<Vec<url::Url>>>>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
+    pub(crate) seeding: parking_lot::Mutex<live::seeding::Clock>,
     pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
     pub(crate) verified_resume:
         parking_lot::Mutex<Option<crate::session_persistence::resume::CleanResume>>,
@@ -333,6 +334,15 @@ pub(crate) struct Transfers {
     pub downloaded: std::sync::atomic::AtomicU64,
 }
 
+impl Transfers {
+    pub(crate) fn snapshot(&self) -> TransferTotals {
+        TransferTotals {
+            uploaded_bytes: self.uploaded.load(Ordering::Relaxed),
+            downloaded_bytes: self.downloaded.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct ManagedTorrent {
     // Static torrent configuration that doesn't change.
     pub shared: Arc<ManagedTorrentShared>,
@@ -345,17 +355,15 @@ pub struct ManagedTorrent {
 impl ManagedTorrent {
     /// Totals survive pause and resume. Session persistence also saves them across restarts.
     pub fn transfer_totals(&self) -> TransferTotals {
-        TransferTotals {
-            uploaded_bytes: self.shared.transfers.uploaded.load(Ordering::Relaxed),
-            downloaded_bytes: self.shared.transfers.downloaded.load(Ordering::Relaxed),
-        }
+        self.shared.transfers.snapshot()
     }
 
-    /// Current per-torrent caps in addition to any session limits.
+    /// Number of accepted BEP 19 mirror URLs.
     pub fn web_seed_count(&self) -> usize {
         self.shared.web_seeds.len()
     }
 
+    /// Current per-torrent caps in addition to any session limits.
     pub fn limits(&self) -> TorrentLimits {
         TorrentLimits {
             peer_limit: self.shared.peer_limit.get(),
@@ -781,6 +789,7 @@ impl ManagedTorrent {
             progress_bytes: 0,
             uploaded_bytes: 0,
             all_time: self.transfer_totals(),
+            seeding: self.seed_stats(),
             trackers: self
                 .shared
                 .tracker_reports

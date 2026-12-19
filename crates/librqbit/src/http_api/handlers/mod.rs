@@ -36,48 +36,127 @@ async fn h_api_root(parts: Parts) -> impl IntoResponse {
         }
     }
 
+    let apis = std::collections::BTreeMap::from([
+        ("GET /", "list all available APIs"),
+        ("GET /dht/stats", "DHT stats"),
+        ("GET /dht/table", "DHT routing table"),
+        ("GET /torrents", "List torrents"),
+        ("GET /torrents/playlist", "Playlist for supported players"),
+        ("GET /stats", "Global session stats"),
+        ("GET /metrics", "Prometheus metrics"),
+        ("GET /stream_logs", "Continuously stream logs"),
+        ("GET /web/", "Web UI"),
+        ("GET /torrents/{id_or_infohash}", "Torrent details"),
+        (
+            "GET /torrents/{id_or_infohash}/metadata",
+            "Download the corresponding torrent file",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/haves",
+            "The bitfield of have pieces",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/playlist",
+            "Playlist for supported players",
+        ),
+        ("GET /torrents/{id_or_infohash}/stats/v1", "Torrent stats"),
+        (
+            "GET /torrents/{id_or_infohash}/peer_stats",
+            "Per peer stats",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/peer_stats/prometheus",
+            "Per peer stats in prometheus format",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/stream/{file_idx}",
+            "Stream a file. Accepts Range header to seek.",
+        ),
+        (
+            "POST /torrents",
+            "Add a torrent here. magnet: or http:// or a local file.",
+        ),
+        (
+            "POST /torrents/create",
+            "Create a torrent and start seeding. Body should be a local folder",
+        ),
+        (
+            "POST /torrents/resolve_magnet",
+            "Resolve a magnet to torrent file bytes",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/file_priorities",
+            "List file priorities",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/file_priorities",
+            "Replace file priorities in metadata order",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/seed_limits",
+            "Get the torrent's share limits",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/seed_limits",
+            "Replace the torrent's share limits",
+        ),
+        (
+            "GET /torrents/activity_limits",
+            "Get the number of allowed active downloads and seeds",
+        ),
+        (
+            "POST /torrents/activity_limits",
+            "Set the number of allowed active downloads and seeds",
+        ),
+        (
+            "GET /torrents/{id_or_infohash}/limits",
+            "Get the torrent's peer and transfer limits",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/limits",
+            "Set the torrent's peer limit and transfer rates in bytes per second",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/reannounce",
+            "Request a fresh tracker announce",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/recheck",
+            "Reopen the files and check every piece",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/tracker_tiers",
+            "Replace a public torrent's tracker tiers or restore them with null",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/scrape",
+            "Request swarm counts from the active tracker",
+        ),
+        ("POST /torrents/{id_or_infohash}/pause", "Pause torrent"),
+        ("POST /torrents/{id_or_infohash}/start", "Resume torrent"),
+        (
+            "POST /torrents/{id_or_infohash}/forget",
+            "Forget about the torrent, keep the files",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/delete",
+            "Forget about the torrent, remove the files",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/add_peers",
+            "Add peers (newline-delimited)",
+        ),
+        (
+            "POST /torrents/{id_or_infohash}/update_only_files",
+            "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}",
+        ),
+        (
+            "POST /rust_log",
+            "Set RUST_LOG to this post launch (for debugging)",
+        ),
+    ]);
     let json = serde_json::json!({
-        "apis": {
-            "GET /": "list all available APIs",
-            "GET /dht/stats": "DHT stats",
-            "GET /dht/table": "DHT routing table",
-            "GET /torrents": "List torrents",
-            "GET /torrents/playlist": "Generate M3U8 playlist for all files in all torrents",
-            "GET /stats": "Global session stats",
-            "GET /metrics": "Prometheus metrics",
-            "GET /stream_logs": "Continuously stream logs",
-            "GET /web/": "Web UI",
-            "GET /torrents/playlist": "Playlist for supported players",
-            "GET /torrents/{id_or_infohash}": "Torrent details",
-            "GET /torrents/{id_or_infohash}/metadata": "Download the corresponding torrent file",
-            "GET /torrents/{id_or_infohash}/haves": "The bitfield of have pieces",
-            "GET /torrents/{id_or_infohash}/playlist": "Generate M3U8 playlist for this torrent",
-            "GET /torrents/{id_or_infohash}/stats/v1": "Torrent stats",
-            "GET /torrents/{id_or_infohash}/peer_stats": "Per peer stats",
-            "GET /torrents/{id_or_infohash}/peer_stats/prometheus": "Per peer stats in prometheus format",
-            "GET /torrents/{id_or_infohash}/stream/{file_idx}": "Stream a file. Accepts Range header to seek.",
-            "GET /torrents/{id_or_infohash}/playlist": "Playlist for supported players",
-            "POST /torrents": "Add a torrent here. magnet: or http:// or a local file.",
-            "POST /torrents/create": "Create a torrent and start seeding. Body should be a local folder",
-            "POST /torrents/resolve_magnet": "Resolve a magnet to torrent file bytes",
-            "GET /torrents/{id_or_infohash}/file_priorities":"List file priorities",
-            "POST /torrents/{id_or_infohash}/file_priorities":"Replace file priorities in metadata order",
-            "GET /torrents/activity_limits":"Get the number of allowed active downloads and seeds",
-            "POST /torrents/activity_limits":"Set the number of allowed active downloads and seeds",
-            "GET /torrents/{id_or_infohash}/limits": "Get the torrent's peer and transfer limits",
-            "POST /torrents/{id_or_infohash}/limits": "Set the torrent's peer limit and transfer rates in bytes per second",
-            "POST /torrents/{id_or_infohash}/reannounce":"Request a fresh tracker announce",
-            "POST /torrents/{id_or_infohash}/recheck":"Reopen the files and check every piece",
-            "POST /torrents/{id_or_infohash}/tracker_tiers":"Replace a public torrent's tracker tiers or restore them with null",
-            "POST /torrents/{id_or_infohash}/scrape": "Request swarm counts from the active tracker",
-            "POST /torrents/{id_or_infohash}/pause": "Pause torrent",
-            "POST /torrents/{id_or_infohash}/start": "Resume torrent",
-            "POST /torrents/{id_or_infohash}/forget": "Forget about the torrent, keep the files",
-            "POST /torrents/{id_or_infohash}/delete": "Forget about the torrent, remove the files",
-            "POST /torrents/{id_or_infohash}/add_peers": "Add peers (newline-delimited)",
-            "POST /torrents/{id_or_infohash}/update_only_files": "Change the selection of files to download. You need to POST json of the following form {\"only_files\": [0, 1, 2]}",
-            "POST /rust_log": "Set RUST_LOG to this post launch (for debugging)",
-        },
+        "apis":apis,
         "server": "rqbit",
         "version": env!("CARGO_PKG_VERSION"),
     });
@@ -94,6 +173,10 @@ pub fn make_api_router(state: ApiState) -> Router {
         .route("/dht/table", get(dht::h_dht_table))
         .route("/stats", get(torrents::h_session_stats))
         .route("/torrents", get(torrents::h_torrents_list))
+        .route(
+            "/torrents/{id}/seed_limits",
+            get(configure::h_get_seed_limits),
+        )
         .route(
             "/torrents/{id}/file_priorities",
             get(configure::h_get_file_priorities),
@@ -132,6 +215,10 @@ pub fn make_api_router(state: ApiState) -> Router {
     if !state.opts.read_only {
         api_router = api_router
             .route("/torrents", post(torrents::h_torrents_post))
+            .route(
+                "/torrents/{id}/seed_limits",
+                post(configure::h_set_seed_limits),
+            )
             .route(
                 "/torrents/activity_limits",
                 post(configure::h_set_activity_limits),

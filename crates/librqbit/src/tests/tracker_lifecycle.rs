@@ -685,6 +685,39 @@ async fn torrent_limits_api_round_trips_and_inactive_scrape_returns_conflict() -
         .error_for_status()?;
     assert_eq!(get.json::<serde_json::Value>().await?, caps);
     assert_eq!(t.limits().peer_limit, 7);
+    let seed = format!("{url}/seed_limits");
+    let rule = serde_json::json!({"max_ratio":2.0,"max_seconds":60,"max_idle_seconds":null});
+    assert_eq!(
+        client
+            .post(&seed)
+            .json(&rule)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?,
+        rule
+    );
+    assert_eq!(
+        client
+            .get(&seed)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?,
+        rule
+    );
+    assert_eq!(
+        client
+            .post(&seed)
+            .json(&serde_json::json!({"max_ratio":0}))
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        422
+    );
     let pri = format!("{url}/file_priorities");
     assert_eq!(
         client

@@ -88,9 +88,11 @@ impl TorrentStateLive {
             .selected_complete
             .swap(finished, Ordering::AcqRel)
             != finished
-            && self.get_approx_have_bytes() < self.metadata.payload_length()
         {
-            self.reannounce();
+            self.set_seeding(finished);
+            if self.get_approx_have_bytes() < self.metadata.payload_length() {
+                self.reannounce();
+            }
         }
     }
 
