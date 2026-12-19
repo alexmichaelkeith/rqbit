@@ -14,6 +14,8 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub enum ConnectionKind {
+    #[serde(rename = "web_seed")]
+    WebSeed,
     #[serde(rename = "tcp")]
     Tcp,
     #[serde(rename = "utp")]
@@ -25,6 +27,7 @@ pub enum ConnectionKind {
 impl std::fmt::Display for ConnectionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ConnectionKind::WebSeed => f.write_str("HTTP seed"),
             ConnectionKind::Tcp => f.write_str("tcp"),
             ConnectionKind::Utp => f.write_str("uTP"),
             ConnectionKind::Socks => f.write_str("socks"),
@@ -168,6 +171,7 @@ impl StreamConnector {
 
     fn get_stat(&self, kind: ConnectionKind, is_v6: bool) -> &SingleStatAtomic {
         let stat = match kind {
+            ConnectionKind::WebSeed => unreachable!("HTTP mirrors do not use the peer dialer"),
             ConnectionKind::Tcp => &self.stats.tcp,
             ConnectionKind::Utp => &self.stats.utp,
             ConnectionKind::Socks => &self.stats.socks,

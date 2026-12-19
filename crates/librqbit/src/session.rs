@@ -186,6 +186,8 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    pub(crate) web_seed_client: Option<reqwest::Client>,
+    web_seed_origins: Vec<url::Url>,
     resolver: Option<Arc<dyn HostResolver>>,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
@@ -548,6 +550,9 @@ impl Default for DhtSessionConfig {
 pub struct SessionOptions {
     /// Peer wire protocol policy for inbound and outbound TCP and uTP.
     pub encryption: crate::EncryptionPolicy,
+    /// Trusted HTTP(S) origins for BEP 19 mirrors in public torrents.
+    /// Empty by default. Origins match the scheme, host and effective port.
+    pub web_seed_origins: Vec<url::Url>,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -620,6 +625,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             encryption: Default::default(),
+            web_seed_origins: Vec::new(),
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             host_resolver: None,
@@ -858,7 +864,7 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
+            let http_builder = || -> anyhow::Result<reqwest::ClientBuilder> {
                 let builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
@@ -886,10 +892,19 @@ impl Session {
                     builder
                 };
 
-                builder
-                    .user_agent(&client_name_and_version)
-                    .build()
-                    .context("error building HTTP(S) client")?
+                Ok(builder.user_agent(&client_name_and_version))
+            };
+            let reqwest_client = http_builder()?.build()
+                .context("error building HTTP(S) client")?;
+            let web_seed_client = if opts.web_seed_origins.is_empty() {
+                None
+            } else {
+                // A redirect could escape the configured origin.
+                let mut builder = http_builder()?.redirect(reqwest::redirect::Policy::none());
+                if proxy_url.is_none() {
+                    builder = builder.no_proxy();
+                }
+                Some(builder.build()?)
             };
 
             let stream_connector = Arc::new(
@@ -968,6 +983,10 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                web_seed_client,
+                web_seed_origins: opts.web_seed_origins.into_iter()
+                    .filter(|u| opts.encryption != crate::EncryptionPolicy::Required || u.scheme() == "https")
+                    .collect(),
                 resolver,
                 connector: stream_connector,
                 root_span: opts.root_span,
@@ -1521,6 +1540,14 @@ impl Session {
             }
         };
         let private = metadata.info.info().private;
+        let web_seeds = if private {
+            vec![]
+        } else {
+            crate::torrent_state::live::web_seed::approved(
+                &metadata.torrent_bytes,
+                &self.web_seed_origins,
+            )
+        };
         let alternate_hash = metadata.info.v2.as_ref().filter(|v| v.hybrid).map(|v| {
             let v2 = v.info_hash.truncate_for_dht();
             if v2 != info_hash {
@@ -1613,6 +1640,7 @@ impl Session {
                 alternate_hash,
                 trackers: trackers.into_iter().collect(),
                 tracker_tiers: tiers,
+                web_seeds,
                 verified_resume: Default::default(),
                 resumed_clean: Default::default(),
                 tracker_reports: Default::default(),

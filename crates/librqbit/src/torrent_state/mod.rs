@@ -287,6 +287,7 @@ pub struct ManagedTorrentShared {
     pub(crate) alternate_hash: Option<Id20>,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
+    pub(crate) web_seeds: Vec<url::Url>,
     pub(crate) tracker_tiers: Vec<Vec<url::Url>>,
     pub(crate) transfers: Arc<Transfers>,
     pub(crate) resumed_clean: std::sync::atomic::AtomicBool,
@@ -347,6 +348,10 @@ impl ManagedTorrent {
     }
 
     /// Current per-torrent caps in addition to any session limits.
+    pub fn web_seed_count(&self) -> usize {
+        self.shared.web_seeds.len()
+    }
+
     pub fn limits(&self) -> TorrentLimits {
         TorrentLimits {
             peer_limit: self.shared.peer_limit.get(),

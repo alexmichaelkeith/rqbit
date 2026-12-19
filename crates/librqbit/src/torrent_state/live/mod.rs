@@ -46,6 +46,7 @@ pub mod peer;
 pub mod peers;
 pub mod stats;
 mod trackers;
+pub(crate) mod web_seed;
 
 use std::{
     borrow::Cow,
@@ -347,6 +348,11 @@ impl TorrentStateLive {
             },
         );
 
+        if !state.shared.web_seeds.is_empty() {
+            state.peers.add_if_not_seen(web_seed::SEED);
+            let _ = state.peer_queue_tx.send(web_seed::SEED);
+        }
+
         state.spawn(
             debug_span!(parent: state.shared.span.clone(), "peer_adder"),
             format!("[{}]peer_adder", state.shared.id),
@@ -573,7 +579,11 @@ impl TorrentStateLive {
             addr,
             incoming: false,
             on_bitfield_notify: Default::default(),
-            flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
+            flow_control: Mutex::new(PeerFlowControl::new(if addr == web_seed::SEED {
+                1
+            } else {
+                state.max_request_window()
+            })),
             state: state.clone(),
             tx,
             counters,
@@ -582,6 +592,25 @@ impl TorrentStateLive {
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
         let _token_guard = handler.cancel_token.clone().drop_guard();
+
+        if addr == web_seed::SEED {
+            let client = state
+                .shared
+                .session
+                .upgrade()
+                .and_then(|s| s.web_seed_client.clone())
+                .ok_or(Error::SessionDestroyed)?;
+            state.peers.with_peer_mut(addr, "web seed", |peer| {
+                peer.connecting_to_live(Id20::default(), &state.peers, ConnectionKind::WebSeed);
+            });
+            let result = tokio::select! {
+                _ = lifetime.cancelled() => Ok(()),
+                result = handler.task_peer_chunk_requester() => result,
+                result = handler.task_web_seed(rx, &client) => result.map_err(Error::Anyhow),
+            };
+            handler.on_peer_died(result.err())?;
+            return Ok(());
+        }
 
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
@@ -645,7 +674,9 @@ impl TorrentStateLive {
         let state = self;
         loop {
             let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
-            if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
+            if (addr == web_seed::SEED || state.shared.options.disable_upload())
+                && state.is_finished_and_no_active_streams()
+            {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
                 continue;
@@ -662,6 +693,15 @@ impl TorrentStateLive {
                 continue;
             }
 
+            if addr == web_seed::SEED && !state.shared.web_seeds.is_empty() {
+                let permit = state.shared.peer_limit.acquire().await;
+                state.spawn(
+                    debug_span!(parent:state.shared.span.clone(),"web_seed"),
+                    format!("[{}]web_seed", state.shared.id),
+                    aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
+                );
+                continue;
+            }
             if addr.port() == 0 {
                 debug!(?addr, "skipping peer with port 0");
                 continue;
@@ -794,6 +834,9 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
+        if addr.port() == 0 {
+            return Ok(false);
+        }
         match self.peers.add_if_not_seen(addr) {
             Some(handle) => handle,
             None => return Ok(false),

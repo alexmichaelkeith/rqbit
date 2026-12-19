@@ -179,6 +179,11 @@ struct Opts {
     #[arg(long, value_enum, default_value = "preferred")]
     encryption: PeerEncryption,
 
+    /// Allow a public torrent to use HTTP seeds at this origin (scheme, host
+    /// and port). Repeat for additional origins. Paths do not restrict access.
+    #[arg(long)]
+    web_seed_origin: Vec<url::Url>,
+
     /// Disable uTP listening and outgoing uTP connections.
     #[arg(long, env = "RQBIT_UTP_LISTEN_DISABLE")]
     disable_utp_listen: bool,
@@ -661,6 +666,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
     };
 
     let mut sopts = SessionOptions {
+        web_seed_origins: opts.web_seed_origin.clone(),
         encryption: match opts.encryption {
             PeerEncryption::Off => librqbit::EncryptionPolicy::Off,
             PeerEncryption::Preferred => librqbit::EncryptionPolicy::Preferred,

@@ -165,7 +165,8 @@ impl Peer {
             if matches!(&self.state, PeerState::Live(..)) {
                 counters.live_outgoing_peers.write().remove(&addr);
             }
-            if matches!(&new, PeerState::Live(..))
+            if addr.port() != 0
+                && matches!(&new, PeerState::Live(..))
                 && self
                     .stats
                     .counters

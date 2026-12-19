@@ -1327,3 +1327,169 @@ async fn force_recheck_reopens_replaced_paths_and_preserves_pause_and_traffic() 
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_seed_origin_allowlist_failover_and_exact_ranges() -> anyhow::Result<()> {
+    use sha1w::{ISha256, Sha256};
+    super::test_util::setup_test_logging();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let origin = format!("http://{}", server.local_addr()?);
+    let bad = format!("{origin}/bad/");
+    let good = format!("{origin}/good/");
+    let bytes = [vec![b'x'; 16384], b"abc".to_vec()].concat();
+    let hash = |buf: &[u8]| {
+        let mut hash = Sha256::new();
+        hash.update(buf);
+        hash.finish()
+    };
+    let layer = [hash(&bytes[..16384]), hash(&bytes[16384..])].concat();
+    let root = hash(&layer);
+    let torrent = [
+        b"d4:infod9:file treed5:a b.cd0:d6:lengthi16387e11:pieces root32:".as_slice(),
+        &root,
+        b"eee12:meta versioni2e4:name5:a b.c12:piece lengthi16384ee12:piece layersd32:",
+        &root,
+        b"64:",
+        &layer,
+        format!("e8:url-listl{}:{}{}:{}ee", bad.len(), bad, good.len(), good).as_bytes(),
+    ]
+    .concat();
+    let dir = tempfile::tempdir()?;
+    let off = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let disabled = off
+        .add_torrent(AddTorrent::from_bytes(torrent.clone()), None)
+        .await?
+        .into_handle()
+        .context("web seeds off")?;
+    disabled.wait_until_initialized().await?;
+    assert_eq!(disabled.web_seed_count(), 0);
+    assert!(
+        timeout(Duration::from_millis(120), server.accept())
+            .await
+            .is_err()
+    );
+    off.stop().await;
+    let data = bytes.clone();
+    let mock = tokio::spawn(async move {
+        let mut seen = vec![];
+        for _ in 0..3 {
+            let (stream, _) = server.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let path = line.split_whitespace().nth(1).context("path")?.to_owned();
+            let mut range = None;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(r) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    range = Some(r.trim().to_owned());
+                }
+            }
+            let range = range.context("range")?;
+            let (a, b) = range.split_once('-').context("bounds")?;
+            let (first, last) = (a.parse::<usize>()?, b.parse::<usize>()?);
+            let body = &data[first..=last];
+            let advertised = if path == "/bad/a%20b.c" {
+                "1-2"
+            } else {
+                ensure!(path == "/good/a%20b.c", "invalid path {path:?}");
+                seen.push((first, last));
+                &range
+            };
+            reader.get_mut().write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {advertised}/16387\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await?;
+            let _ = reader.get_mut().write_all(body).await;
+        }
+        seen.sort();
+        Ok::<_, anyhow::Error>(seen)
+    });
+    let dest = tempfile::tempdir()?;
+    let active = Session::new_with_opts(
+        dest.path().into(),
+        SessionOptions {
+            web_seed_origins: vec![Url::parse(&origin)?],
+            disable_trackers: true,
+            ..isolated()
+        },
+    )
+    .await?;
+    let handle = active
+        .add_torrent(AddTorrent::from_bytes(torrent), None)
+        .await?
+        .into_handle()
+        .context("web seeds on")?;
+    assert_eq!(handle.web_seed_count(), 2);
+    timeout(Duration::from_secs(10), handle.wait_until_completed()).await??;
+    assert_eq!(
+        timeout(Duration::from_secs(3), mock).await???,
+        vec![(0, 16383), (16384, 16386)]
+    );
+    assert_eq!(std::fs::read(dest.path().join("a b.c"))?, bytes);
+    assert_eq!(handle.transfer_totals().downloaded_bytes, 16387);
+    active.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_seed_rejects_private_or_unapproved_origins_and_respects_required_encryption()
+-> anyhow::Result<()> {
+    super::test_util::setup_test_logging();
+    let origin = "http://127.0.0.1:1";
+    for (private, encryption, allowed, expected) in [
+        (true, crate::EncryptionPolicy::Preferred, origin, 0),
+        (false, crate::EncryptionPolicy::Required, origin, 0),
+        (
+            false,
+            crate::EncryptionPolicy::Preferred,
+            "http://127.0.0.1:2",
+            0,
+        ),
+        (false, crate::EncryptionPolicy::Preferred, origin, 1),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut torrent = metainfo(origin);
+        if !private {
+            let pos = torrent
+                .windows(11)
+                .position(|b| b == b"7:privatei1")
+                .unwrap();
+            torrent[pos + 10] = b'0';
+        }
+        torrent.pop();
+        torrent.extend(format!("8:url-list{}:{origin}e", origin.len()).as_bytes());
+        let session = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                web_seed_origins: vec![Url::parse(allowed)?],
+                encryption,
+                disable_trackers: true,
+                ..isolated()
+            },
+        )
+        .await?;
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("mirror")?;
+        handle.wait_until_initialized().await?;
+        assert_eq!(handle.web_seed_count(), expected);
+        session.stop().await;
+    }
+    Ok(())
+}
