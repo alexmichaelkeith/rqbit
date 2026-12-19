@@ -40,7 +40,7 @@ impl Peer {
         counters: &PeerStates,
         connection_kind: ConnectionKind,
     ) -> Self {
-        let state = PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind));
+        let state = PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind));
         for counter in [&counters.session_stats, &counters.stats] {
             counter.inc(&state);
         }
@@ -213,7 +213,7 @@ impl Peer {
         match self.take_state(counters) {
             PeerState::Queued | PeerState::Dead | PeerState::NotNeeded => {
                 self.set_state(
-                    PeerState::Live(LivePeerState::new(peer_id, tx, true, connection_kind)),
+                    PeerState::Live(LivePeerState::new(peer_id, tx, false, connection_kind)),
                     counters,
                 );
             }

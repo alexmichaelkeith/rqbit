@@ -39,6 +39,7 @@
 // > so don't lock them both at the same time at all, or at the worst lock them in the
 // > same order (peers one first, then the global one).
 
+mod choker;
 pub mod peer;
 pub mod peers;
 pub mod stats;
@@ -181,6 +182,8 @@ pub enum AddIncomingPeerResult {
 
 pub struct TorrentStateLive {
     peers: PeerStates,
+    choker: Mutex<choker::Choker>,
+    choker_wakeup: Notify,
     pub(crate) shared: Arc<ManagedTorrentShared>,
     metadata: Arc<TorrentMetadata>,
     _locked: RwLock<TorrentStateLocked>,
@@ -270,6 +273,8 @@ impl TorrentStateLive {
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
+            choker: Default::default(),
+            choker_wakeup: Notify::new(),
             peers: PeerStates {
                 session_stats: session_stats.peers.clone(),
                 stats: Default::default(),
@@ -342,6 +347,12 @@ impl TorrentStateLive {
             debug_span!(parent: state.shared.span.clone(), "peer_adder"),
             format!("[{}]peer_adder", state.shared.id),
             state.clone().task_peer_adder(peer_queue_rx),
+        );
+
+        state.spawn(
+            debug_span!(parent: state.shared.span.clone(), "choker"),
+            format!("[{}]choker", state.shared.id),
+            state.clone().task_choker(),
         );
 
         state.spawn(
@@ -1122,7 +1133,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 .context("on_bitfield")?,
             Message::Choke => self.on_i_am_choked(),
             Message::Unchoke => self.on_i_am_unchoked(),
-            Message::Interested => self.on_peer_interested(),
+            Message::Interested => self.update_peer_interest(true),
             Message::Piece(piece) => self
                 .on_received_piece(piece)
                 .await
@@ -1131,9 +1142,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 trace!("keepalive received");
             }
             Message::Have(h) => self.on_have(h),
-            Message::NotInterested => {
-                trace!("received \"not interested\", but we don't process it yet")
-            }
+            Message::NotInterested => self.update_peer_interest(false),
             Message::Cancel(_) => {
                 trace!("received \"cancel\", but we don't process it yet")
             }
@@ -1188,6 +1197,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
         Ok(())
+    }
+
+    fn may_upload(&self) -> bool {
+        self.state.choker.lock().allows(self.addr)
     }
 
     fn on_uploaded_bytes(&self, bytes: u32) {
@@ -1319,6 +1332,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
 impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
+        self.state
+            .choker
+            .lock()
+            .remove(self.addr, tokio::time::Instant::now());
         let peers = &self.state.peers;
         let handle = self.addr;
         let mut pe = match peers.states.get_mut(&handle) {
@@ -1550,6 +1567,10 @@ impl PeerHandler {
             anyhow::bail!("upload disabled, but peer requested a piece")
         }
 
+        if !self.may_upload() {
+            // Requests already on the wire when we choke are harmless.
+            return Ok(());
+        }
         let piece_index = match self.state.lengths.validate_piece_index(request.index) {
             Some(p) => p,
             None => {
@@ -1831,9 +1852,20 @@ impl PeerHandler {
         self.notify_request_slots_changed();
     }
 
-    fn on_peer_interested(&self) {
-        trace!("peer is interested");
-        self.state.peers.mark_peer_interested(self.addr, true);
+    fn update_peer_interest(&self, interested: bool) {
+        if self.state.peers.mark_peer_interested(self.addr, interested) != Some(!interested)
+            || self.state.shared.options.disable_upload()
+        {
+            return;
+        }
+        let mut choker = self.state.choker.lock();
+        let now = tokio::time::Instant::now();
+        if interested {
+            choker.interested(self.addr, &self.tx, &self.counters, now);
+            self.state.choker_wakeup.notify_one();
+        } else {
+            choker.remove(self.addr, now);
+        }
     }
 
     fn on_i_am_unchoked(&self) {

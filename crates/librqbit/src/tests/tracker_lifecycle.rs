@@ -261,3 +261,81 @@ async fn tracker_lifetime_counters_survive_pause_and_json_restart() -> anyhow::R
     session.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choker_wire_denies_uninterested_and_fifth_peer_until_slot_opens() -> anyhow::Result<()> {
+    use peer_binary_protocol::Handshake;
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+
+    super::test_util::setup_test_logging();
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("test"), b"abc")?;
+    let session = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    let seed = session
+        .add_torrent(
+            AddTorrent::from_bytes(metainfo("http://127.0.0.1:1")),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seed")?;
+    timeout(Duration::from_secs(5), seed.wait_until_completed()).await??;
+    let mut peers = Vec::new();
+    let expect = |id: u8| [0, 0, 0, 1, id];
+    async fn frame(peer: &mut TcpStream) -> anyhow::Result<[u8; 5]> {
+        let mut b = [0; 5];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut b)).await??;
+        Ok(b)
+    }
+    for i in 0..5 {
+        let mut peer = TcpStream::connect(session.listen_addr().unwrap()).await?;
+        let mut buf = [0; 68];
+        let handshake_len = Handshake::new(seed.info_hash(), librqbit_core::Id20::new([i; 20]))
+            .serialize_unchecked_len(&mut buf);
+        assert_eq!(handshake_len, buf.len());
+        buf[20..28].fill(0); // no peer extensions
+        peer.write_all(&buf).await?;
+        timeout(Duration::from_secs(5), peer.read_exact(&mut buf)).await??;
+        assert_eq!(frame(&mut peer).await?, [0, 0, 0, 2, 5]);
+        assert_eq!(peer.read_u8().await?, 128);
+        assert!(
+            timeout(Duration::from_millis(80), peer.read_u8())
+                .await
+                .is_err()
+        );
+        peer.write_all(&expect(2)).await?;
+        if i < 4 {
+            assert_eq!(frame(&mut peer).await?, expect(1));
+        } else {
+            // A request sent while still choked must not trigger a disk read/upload.
+            peer.write_all(&[0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3])
+                .await?;
+            assert!(
+                timeout(Duration::from_millis(150), peer.read_u8())
+                    .await
+                    .is_err()
+            );
+        }
+        peers.push(peer);
+    }
+    peers[0].write_all(&expect(3)).await?;
+    assert_eq!(frame(&mut peers[0]).await?, expect(0));
+    assert_eq!(frame(&mut peers[4]).await?, expect(1));
+    assert_eq!(seed.transfer_totals().uploaded_bytes, 0);
+    session.stop().await;
+    Ok(())
+}
