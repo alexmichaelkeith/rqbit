@@ -204,6 +204,15 @@ impl TrackerHandle {
         self.completed.notify_one();
     }
 
+    /// End this registration without a stop event, for when a handle with the
+    /// same peer id and port announces at once: the tracker then sees one
+    /// continuous peer, and no late stop can unregister the successor.
+    pub fn hand_over(mut self) {
+        self.task.abort();
+        // Drop cancels the token; the aborted task must not see that as a stop.
+        self.stop = CancellationToken::new();
+    }
+
     pub async fn stop(mut self) {
         self.stop.cancel();
         if tokio::time::timeout(STOP_DEADLINE, &mut self.task)

@@ -1686,10 +1686,17 @@ impl Session {
                     _ = self.cancellation_token.cancelled() => Err(anyhow::anyhow!("session stopped during metadata lookup")),
                     result = self.resolve_magnet(info_hash, expected_v2,peer_rx,&trackers,opts.peer_opts,peer_limit) => result,
                 };
-                // Retire our temporary registration before the live handle's
-                // started event. A late stop could unregister the download.
+                // The live handle announces with the same peer id and port, so
+                // it takes over this registration. A stop here would cost up to
+                // the stop deadline on every magnet add and show private
+                // trackers started, stopped, started. Say goodbye when the
+                // lookup failed or the torrent starts paused.
                 if let Some(monitor) = monitor {
-                    monitor.stop().await;
+                    if resolved.is_ok() && !opts.paused {
+                        monitor.hand_over();
+                    } else {
+                        monitor.stop().await;
+                    }
                 }
                 let resolved = resolved?;
                 // Never retain discovery streams or untrusted peers after learning private=1.

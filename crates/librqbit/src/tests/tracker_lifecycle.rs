@@ -54,41 +54,52 @@ async fn tracker(
 ) -> anyhow::Result<()> {
     loop {
         let (socket, _) = listener.accept().await?;
-        let mut reader = BufReader::new(socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        let target = line.split_whitespace().nth(1).context("request")?;
-        let url = Url::parse(&format!("http://localhost{target}"))?;
-        let mut body = b"d8:completei4e10:incompletei2e8:intervali3600e".to_vec();
-        match listener.local_addr()?.ip() {
-            IpAddr::V4(ip) => {
-                body.extend_from_slice(b"5:peers6:");
-                body.extend_from_slice(&ip.octets());
+        // A client may drop a request half way, as an aborted lookup does.
+        let served: anyhow::Result<()> = async {
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            let target = line.split_whitespace().nth(1).context("request")?;
+            let url = Url::parse(&format!("http://localhost{target}"))?;
+            let mut body = b"d8:completei4e10:incompletei2e8:intervali3600e".to_vec();
+            match listener.local_addr()?.ip() {
+                IpAddr::V4(ip) => {
+                    body.extend_from_slice(b"5:peers6:");
+                    body.extend_from_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    body.extend_from_slice(b"6:peers618:");
+                    body.extend_from_slice(&ip.octets());
+                }
             }
-            IpAddr::V6(ip) => {
-                body.extend_from_slice(b"6:peers618:");
-                body.extend_from_slice(&ip.octets());
+            body.extend_from_slice(&seed_port.to_be_bytes());
+            body.extend_from_slice(b"15:warning message4:slowe");
+            if url.path() != "/backup" {
+                body = b"d14:failure reason4:busye".to_vec();
             }
-        }
-        body.extend_from_slice(&seed_port.to_be_bytes());
-        body.extend_from_slice(b"15:warning message4:slowe");
-        if url.path() != "/backup" {
-            body = b"d14:failure reason4:busye".to_vec();
-        }
-        seen.send(url)?;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
-                break;
+            seen.send(url)?;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
             }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let socket = reader.get_mut();
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            Ok(())
         }
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let socket = reader.get_mut();
-        let _ = socket.write_all(header.as_bytes()).await;
-        let _ = socket.write_all(&body).await;
+        .await;
+        if let Err(error) = served {
+            if seen.is_closed() {
+                return Err(error);
+            }
+            eprintln!("fake tracker dropped a connection: {error:#}");
+        }
     }
 }
 
@@ -2505,6 +2516,82 @@ async fn magnet_tracker_only_respects_tiers_and_retires_lookup_before_live_annou
     expect(&mut seen, "/backup", "completed", 5, 0).await?;
     client.stop().await;
     expect(&mut seen, "/backup", "stopped", 5, 0).await?;
+    seed.stop().await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpaused_magnet_hands_its_lookup_registration_to_the_live_announce() -> anyhow::Result<()>
+{
+    let (info, hash) = v2_pair_info();
+    let data = [b"d4:info".as_slice(), &info, b"12:piece layersdee"].concat();
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    std::fs::create_dir(src.path().join("pair"))?;
+    std::fs::write(src.path().join("pair/a"), b"abc")?;
+    std::fs::write(src.path().join("pair/b"), b"de")?;
+    let seed = Session::new_with_opts(
+        src.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                mode: crate::ListenerMode::TcpOnly,
+                ..Default::default()
+            }),
+            ..isolated()
+        },
+    )
+    .await?;
+    let s = seed
+        .add_torrent(
+            AddTorrent::from_bytes(data),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("seeder")?;
+    timeout(Duration::from_secs(6), s.wait_until_completed()).await??;
+    let fake = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let base = format!("http://{}", fake.local_addr()?);
+    let (tx, mut seen) = mpsc::unbounded_channel();
+    let server = tokio::spawn(tracker(fake, seed.listen_addr().unwrap().port(), tx));
+    let client = Session::new_with_opts(dst.path().into(), isolated()).await?;
+    let uri = format!(
+        "magnet:?xt=urn:btmh:1220{}&tr={base}/unavailable&tr={base}/backup",
+        hex::encode(hash.0)
+    );
+    let started = std::time::Instant::now();
+    let h = timeout(
+        Duration::from_secs(10),
+        client.add_torrent(
+            AddTorrent::from_url(uri),
+            Some(AddTorrentOptions {
+                tracker_only_metadata: true,
+                ..Default::default()
+            }),
+        ),
+    )
+    .await??
+    .into_handle()
+    .context("client")?;
+    // The lookup returns without waiting on a goodbye to either tracker.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    expect(&mut seen, "/unavailable", "started", 0, 1).await?;
+    expect(&mut seen, "/backup", "started", 0, 1).await?;
+    // The next request is the live handle's own announce, never a stop.
+    expect(&mut seen, "/unavailable", "started", 0, 5).await?;
+    expect(&mut seen, "/backup", "started", 0, 5).await?;
+    timeout(Duration::from_secs(6), h.wait_until_completed()).await??;
+    client.stop().await;
     seed.stop().await;
     server.abort();
     Ok(())
