@@ -209,7 +209,17 @@ impl PieceTracker {
         if self.chunks.has_all_pieces() {
             return AcquireResult::NoneAvailable;
         }
-        for piece in &mut req.priority_pieces {
+        // Stream-only mode (no file priorities) must never do background work,
+        // so stealing is then limited to the stream's own pieces.
+        let priority: Vec<ValidPieceIndex> = req.priority_pieces.by_ref().collect();
+        let stream_only = req.file_priorities.is_empty();
+        let only = stream_only.then_some(priority.as_slice());
+        // A piece held far longer than this peer needs is taken over first, so a
+        // silent peer cannot stall a stream.
+        if let Some(result) = self.try_steal(&req, 10.0, only) {
+            return result;
+        }
+        for &piece in &priority {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
                 && !self.verifying.contains(&piece)
@@ -218,8 +228,12 @@ impl PieceTracker {
                 return self.reserve_piece(piece, req.peer);
             }
         }
-        if req.file_priorities.is_empty() {
-            return AcquireResult::NoneAvailable;
+        if stream_only {
+            // No background picking or endgame, but a stalled stream piece may
+            // still move to a faster peer.
+            return self
+                .try_steal(&req, 3.0, only)
+                .unwrap_or(AcquireResult::NoneAvailable);
         }
 
         if self.picked_first && req.file_priorities.len() == req.file_infos.len() {
@@ -295,7 +309,7 @@ impl PieceTracker {
             entry.duplicate = Some(req.peer);
             return AcquireResult::Endgame(piece);
         }
-        if let Some(result) = self.try_steal(&req, 3.0) {
+        if let Some(result) = self.try_steal(&req, 3.0, None) {
             return result;
         }
         AcquireResult::NoneAvailable
@@ -328,6 +342,7 @@ impl PieceTracker {
         &mut self,
         req: &AcquireRequest<I, P, S>,
         threshold: f64,
+        only: Option<&[ValidPieceIndex]>,
     ) -> Option<AcquireResult>
     where
         I: Iterator<Item = ValidPieceIndex>,
@@ -344,6 +359,7 @@ impl PieceTracker {
             .iter()
             .filter(|(_, info)| info.peer != req.peer && info.duplicate.is_none())
             .filter(|(p, _)| (req.peer_has_piece)(**p))
+            .filter(|(p, _)| only.is_none_or(|only| only.contains(p)))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
             .max_by_key(|(_, _, elapsed)| *elapsed)?;
@@ -1021,6 +1037,47 @@ mod tests {
             _ => panic!("Expected Stolen, got {:?}", result),
         }
     }
+    #[test]
+    fn stalled_stream_piece_moves_to_a_faster_peer_in_stream_only_mode() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(4));
+        let files = make_test_file_infos(4);
+        let stream = tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(2)
+            .unwrap();
+        let first = tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::once(stream),
+            file_priorities: &[],
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        });
+        assert!(
+            matches!(first, AcquireResult::Reserved(p) if p == stream),
+            "{first:?}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+        // Background completion is off, so file priorities are empty.
+        let second = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(1)),
+            priority_pieces: std::iter::once(stream),
+            file_priorities: &[],
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        });
+        match second {
+            AcquireResult::Stolen { piece, from_peer } => {
+                assert_eq!((piece, from_peer), (stream, peer(1)));
+            }
+            other => panic!("expected the stalled stream piece to be stolen, got {other:?}"),
+        }
+    }
+
     fn ordinary(tracker: &mut PieceTracker, id: u8) -> AcquireResult {
         let files = make_test_file_infos(tracker.chunks().get_lengths().total_pieces());
         tracker.acquire_piece(AcquireRequest {
